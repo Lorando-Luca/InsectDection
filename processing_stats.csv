@@ -1,0 +1,2 @@
+Pipeline_Name,Total_Sets_Evaluated,Successfully_Saved_Frames,Discarded_Min_Coverage,Discarded_Max_Coverage,Total_Processing_Time_Sec,Avg_Time_Per_Frame_Sec,Avg_FPS
+"3-Frame Motion Likelihood (t-1, t, t+1)",60,60,0,0,1.3476,0.0225,44.52
