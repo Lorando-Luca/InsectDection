@@ -1,6 +1,7 @@
 import cv2
 import os
 import shutil
+from tqdm import tqdm
 
 from frame_processing import DISCARDED_DIR, OUTPUT_DIR, process_extracted_frames
 
@@ -10,10 +11,10 @@ from frame_processing import DISCARDED_DIR, OUTPUT_DIR, process_extracted_frames
 VIDEO_FILE = "InputVideo/Basic1.AVI" 
 RAW_FRAMES_DIR = "RawExtractedFrames"
 
-# --- NEW / MODIFIED PARAMETERS ---
-START_TIME_SEC = 5.0          # Where to start extracting (in seconds)
-DURATION_SEC = 2.0            # How many seconds of video to extract
-TARGET_FPS = 30.0             # Desired frames per second for extraction
+# --- PARAMETERS ---
+START_TIME_SEC = 0.0          # Where to start extracting (in seconds)
+DURATION_SEC = 30.0            # Set to 0 to extract all remaining frames until end of video
+TARGET_FPS = 15.0             # Desired frames per second for extraction
 # ==========================================
 
 def setup_folder(folder_path):
@@ -34,7 +35,10 @@ def setup_folder(folder_path):
                 print(f"Failed to delete {file_path}. Reason: {e}")
 
 def extract_raw_frames(video_path, output_dir, target_fps, start_time, duration_sec):
-    """Extracts raw frames based on start time, duration, and target FPS."""
+    """Extracts raw frames based on start time, duration, and target FPS.
+    If duration_sec <= 0, processes the video until the end.
+    Displays a progress bar tracking extracted frames.
+    """
     setup_folder(output_dir)
     
     cap = cv2.VideoCapture(video_path)
@@ -43,26 +47,41 @@ def extract_raw_frames(video_path, output_dir, target_fps, start_time, duration_
         return
 
     original_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    total_video_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     interval = max(1, int(round(original_fps / target_fps)))
     
-    # Calculate total frames needed based on duration and target fps
-    total_processed_needed = int(duration_sec * target_fps)
-    
+    # Seek to start position
     if start_time > 0.0:
         cap.set(cv2.CAP_PROP_POS_MSEC, start_time * 1000.0)
         print(f"Skipping to start time: {start_time} seconds...")
 
     starting_frame_index = int(start_time * original_fps)
+    
+    # Calculate target frames to extract and maximum iterations needed
+    if duration_sec > 0.0:
+        total_processed_needed = int(duration_sec * target_fps)
+        frames_to_extract = total_processed_needed + 2
+    else:
+        frames_to_extract = None
+
+    # Determine total frames to display on the tqdm progress bar
+    if frames_to_extract is not None:
+        pbar_total = frames_to_extract
+    else:
+        remaining_raw_frames = max(0, total_video_frames - starting_frame_index)
+        pbar_total = remaining_raw_frames // interval
+
     frame_index = 0        
     extracted_count = 0   
-    
-    # We need exactly 2 extra frames to create the rolling 3-frame buffer for processing
-    frames_to_extract = total_processed_needed + 2 
+
+    # Initialize tqdm progress bar
+    pbar = tqdm(total=pbar_total, desc="Extracting Frames", unit="frame")
 
     while True:
         ret, frame = cap.read()
 
-        if not ret or extracted_count >= frames_to_extract:
+        # Stop if video reaches the end OR target extraction limit is reached
+        if not ret or (frames_to_extract is not None and extracted_count >= frames_to_extract):
             break
 
         if frame_index % interval == 0:
@@ -70,9 +89,11 @@ def extract_raw_frames(video_path, output_dir, target_fps, start_time, duration_
             filename = os.path.join(output_dir, f"frame_{curr_frame_id:06d}.png")
             cv2.imwrite(filename, frame)
             extracted_count += 1
+            pbar.update(1)
 
         frame_index += 1
 
+    pbar.close()
     cap.release()
     print(f"Extraction Complete: Saved {extracted_count} raw frames to '{output_dir}'.\n")
 
