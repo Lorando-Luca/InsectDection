@@ -242,7 +242,7 @@ def process_extracted_frames(raw_dir, out_dir, discard_dir):
 
     print(f"Processing {len(frame_files)} frames from '{raw_dir}'...\n")
 
-    for i in range(len(frame_files) - 2):
+    for idx, i in enumerate(range(len(frame_files) - 2), start=1):
         file_prev = os.path.join(raw_dir, frame_files[i])
         file_curr = os.path.join(raw_dir, frame_files[i+1])
         file_next = os.path.join(raw_dir, frame_files[i+2])
@@ -277,7 +277,7 @@ def process_extracted_frames(raw_dir, out_dir, discard_dir):
             discard_max_coverage += 1
             cv2.imwrite(os.path.join(discard_dir, f"discard_max_{curr_frame_name}"), result_frame)
         else:
-            cv2.imwrite(os.path.join(out_dir, f"processed_{curr_frame_name}"), result_frame)
+            cv2.imwrite(os.path.join(out_dir, f"processed_frame_{idx:06d}.png"), result_frame)
             saved_count += 1
 
         total_processing_time += (time.time() - start_time)

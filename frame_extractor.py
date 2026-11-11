@@ -12,9 +12,9 @@ VIDEO_FILE = "InputVideo/Basic1.AVI"
 RAW_FRAMES_DIR = "RawExtractedFrames"
 
 # --- PARAMETERS ---
-START_TIME_SEC = 0.0          # Where to start extracting (in seconds)
-DURATION_SEC = 30.0            # Set to 0 to extract all remaining frames until end of video
-TARGET_FPS = 15.0             # Desired frames per second for extraction
+START_TIME_SEC = 5.0          # Where to start extracting (in seconds)
+DURATION_SEC = 2            # Set to 0 to extract all remaining frames until end of video
+TARGET_FPS = 30.0             # Desired frames per second for extraction
 # ==========================================
 
 def setup_folder(folder_path):
