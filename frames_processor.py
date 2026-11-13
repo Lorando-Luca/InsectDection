@@ -23,17 +23,19 @@ PIPELINE_NAME = "3-Frame Motion Likelihood (t-1, t, t+1)"
 
 # 3 frame parameters
 DEFAULT_BLUR_SIZE = 5                               
-DEFAULT_DOWNSCALE_RATIO = 0.75   
-DEFAULT_THRESHOLD = 75          
+DEFAULT_DOWNSCALE_RATIO = 0.75  
+DEFAULT_THRESHOLD = 50          
 DEFAULT_BUFFER_SIZE = 20    
 
-# --- CLUSTERING PARAMETERS ---                     
+# --- CLUSTERING & BOX PARAMETERS ---                     
 MIN_CLUSTER_AREA = 1000 
-CROP_BOX_SIZE = 150                       
+MERGE_DIST = 120
+CROP_PADDING = 30
+MIN_BOX_SIZE = 100                       
 
 # --- COVERAGE THRESHOLD PARAMETERS ---
 MIN_MASK_COVERAGE_PCT = 0.0   
-MAX_MASK_COVERAGE_PCT = 50.0  
+MAX_MASK_COVERAGE_PCT = 35.0  
 # ==========================================
 
 def setup_folder(folder_path):
@@ -106,7 +108,7 @@ def process_extracted_frames(raw_dir, out_dir, discard_dir, yolo_crops_dir):
         total_sets += 1
         start_time = time.time()
 
-        # Unpack final result frame and the YOLO crops list
+        # Unpack final result frame and the YOLO crops list using updated signature
         result_frame, crops = process_frame(
             frame_prev, frame_curr, frame_next,
             orig_shape=orig_shape,
@@ -115,9 +117,19 @@ def process_extracted_frames(raw_dir, out_dir, discard_dir, yolo_crops_dir):
             threshold=DEFAULT_THRESHOLD,
             buffer_size=DEFAULT_BUFFER_SIZE,
             min_cluster_area=MIN_CLUSTER_AREA,
-            box_size=CROP_BOX_SIZE
+            merge_dist=MERGE_DIST,
+            padding=CROP_PADDING,
+            min_box_size=MIN_BOX_SIZE,
+            max_coverage_pct=MAX_MASK_COVERAGE_PCT
         )
         
+        # --- ADAPTED: Handle case where pipeline returns None due to exceeding max coverage ---
+        if result_frame is None:
+            discard_max_coverage += 1
+            total_processing_time += (time.time() - start_time)
+            pbar.update(1)
+            continue
+
         # Calculate coverage by checking non-zero pixels in the masked output frame
         gray_result = cv2.cvtColor(result_frame, cv2.COLOR_BGR2GRAY)
         non_zero_pixels = cv2.countNonZero(gray_result)

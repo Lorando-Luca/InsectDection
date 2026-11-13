@@ -7,12 +7,12 @@ from frames_processor import DISCARDED_DIR, OUTPUT_DIR,YOLO_CROPS_DIR, process_e
 # ==========================================
 # GLOBAL CONFIGURATION PARAMETERS (PART 1)
 # ==========================================
-VIDEO_FILE = "InputVideo/Basic1.AVI" 
+VIDEO_FILE = f"InputVideo\Basic3.mp4"
 RAW_FRAMES_DIR = "RawExtractedFrames"
 
 # --- PARAMETERS ---
-START_TIME_SEC = 5.0          # Where to start extracting (in seconds)
-DURATION_SEC = 10            # Set to 0 to extract all remaining frames until end of video
+START_TIME_SEC = 120        # Where to start extracting (in seconds)
+DURATION_SEC = 15           # Set to 0 to extract all remaining frames until end of video
 TARGET_FPS = 20.0             # Desired frames per second for extraction
 # ==========================================
 
