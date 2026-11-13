@@ -3,6 +3,7 @@ import os
 import shutil
 import time
 import csv
+from tqdm import tqdm
 from pipeline_core import process_frame, process_frame_absolute
 
 # ==========================================
@@ -11,14 +12,11 @@ from pipeline_core import process_frame, process_frame_absolute
 # Directory containing raw extracted frames for the main pipeline
 RAW_FRAMES_DIR = "RawExtractedFrames"                
 
-# Directories for single-frame isolated parameter tests
-TEST_FRAMES_DIR = os.path.join("TestRes", "TestFrames")               
-TEST_OUTPUT_DIR = os.path.join("TestRes", "Isolated_Tests_Output")    
-
 # Main root directory for full pipeline output
 PROCESSED_FRAMES_DIR = "ProcessedFrames"
 OUTPUT_DIR = os.path.join(PROCESSED_FRAMES_DIR, "ProcessedFrame_Output") 
 DISCARDED_DIR = os.path.join(PROCESSED_FRAMES_DIR, "DiscardedFrames_Output")
+YOLO_CROPS_DIR = os.path.join(PROCESSED_FRAMES_DIR, "YOLO_Crops_Output")
 STATS_FILE = os.path.join(PROCESSED_FRAMES_DIR, "processing_stats.csv")
 
 PIPELINE_NAME = "3-Frame Motion Likelihood (t-1, t, t+1)"
@@ -26,13 +24,11 @@ PIPELINE_NAME = "3-Frame Motion Likelihood (t-1, t, t+1)"
 # 3 frame parameters
 DEFAULT_BLUR_SIZE = 5                               
 DEFAULT_DOWNSCALE_RATIO = 0.75   
-DEFAULT_THRESHOLD = 45          
+DEFAULT_THRESHOLD = 75          
 DEFAULT_BUFFER_SIZE = 20    
 
-# --- CLUSTERING PARAMETERS ---
-MIN_CLUSTER_SIDE = 45                     
-MIN_CLUSTER_AREA = MIN_CLUSTER_SIDE ** 2  
-MERGE_DISTANCE = 100                      
+# --- CLUSTERING PARAMETERS ---                     
+MIN_CLUSTER_AREA = 1000 
 CROP_BOX_SIZE = 150                       
 
 # --- COVERAGE THRESHOLD PARAMETERS ---
@@ -58,91 +54,16 @@ def setup_folder(folder_path):
                 print(f"Failed to delete {file_path}. Reason: {e}")
 
 # ==========================================
-# TEST FUNCTION: ISOLATED PARAMETER TESTING 
-# ==========================================
-def run_isolated_parameter_test(param_to_test="blur_size", test_values=[0, 5, 6, 10]):
-    print(f"\n==========================================")
-    print(f"STARTING ISOLATED PARAMETER TEST")
-    print(f"==========================================")
-    setup_folder(TEST_OUTPUT_DIR)
-
-    path_prev = os.path.join(TEST_FRAMES_DIR, "base_test_frame1.png")
-    path_curr = os.path.join(TEST_FRAMES_DIR, "base_test_frame2.png")
-    path_next = os.path.join(TEST_FRAMES_DIR, "base_test_frame3.png")
-
-    frame_prev = cv2.imread(path_prev)
-    frame_curr = cv2.imread(path_curr)
-    frame_next = cv2.imread(path_next)
-
-    if frame_prev is None or frame_curr is None or frame_next is None:
-        print(f"Error: Could not load real test frames from '{TEST_FRAMES_DIR}'.")
-        return
-
-    orig_shape = frame_curr.shape[:2]
-    processed_results = []
-
-    print(f"Isolating parameter: [{param_to_test}] across values: {test_values}\n")
-
-    for val in test_values:
-        current_params = {
-            "blur_size": DEFAULT_BLUR_SIZE,
-            "downscale_ratio": DEFAULT_DOWNSCALE_RATIO,
-            "threshold": DEFAULT_THRESHOLD,
-            "buffer_size": DEFAULT_BUFFER_SIZE,
-            "min_cluster_area": MIN_CLUSTER_AREA,
-            "merge_dist": MERGE_DISTANCE,
-            "box_size": CROP_BOX_SIZE
-        }
-        current_params[param_to_test] = val
-
-        print(f"Testing {param_to_test} = {val}...")
-        
-        # Pipeline now returns only the result_frame
-        res_frame = process_frame(
-            frame_prev, frame_curr, frame_next,
-            orig_shape=orig_shape,
-            blur_size=current_params["blur_size"],
-            downscale_ratio=current_params["downscale_ratio"],
-            threshold=current_params["threshold"],
-            buffer_size=current_params["buffer_size"],
-            min_cluster_area=current_params["min_cluster_area"],
-            merge_dist=current_params["merge_dist"],
-            box_size=current_params["box_size"]
-        )
-
-        if res_frame is not None:
-            display_img = res_frame.copy()
-            label_text = f"{param_to_test}={val}"
-            cv2.putText(display_img, label_text, (25, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 6)
-            cv2.putText(display_img, label_text, (25, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 0), 2)
-
-            file_path = os.path.join(TEST_OUTPUT_DIR, f"test_{param_to_test}_{val}.png")
-            cv2.imwrite(file_path, display_img)
-            processed_results.append(display_img)
-
-    if processed_results:
-        target_height = 400
-        resized_results = []
-        for img in processed_results:
-            h, w = img.shape[:2]
-            target_width = int(target_height * (w / h))
-            resized_results.append(cv2.resize(img, (target_width, target_height)))
-
-        comparison_grid = cv2.hconcat(resized_results)
-        grid_path = os.path.join(TEST_OUTPUT_DIR, f"comparison_grid_{param_to_test}.png")
-        cv2.imwrite(grid_path, comparison_grid)
-        print(f"\nParameter test finished! Outputs saved inside '{TEST_OUTPUT_DIR}/'.\n")
-
-# ==========================================
 # MAIN BATCH PROCESSING PIPELINE
 # ==========================================
-def process_extracted_frames(raw_dir, out_dir, discard_dir):
+def process_extracted_frames(raw_dir, out_dir, discard_dir, yolo_crops_dir):
     print(f"==========================================")
     print(f"STARTING FULL BATCH FRAME PIPELINE")
     print(f"==========================================")
     os.makedirs(PROCESSED_FRAMES_DIR, exist_ok=True)
     setup_folder(out_dir)
     setup_folder(discard_dir)
+    setup_folder(yolo_crops_dir)
 
     if not os.path.exists(raw_dir):
         print(f"Error: Directory '{raw_dir}' does not exist.")
@@ -166,9 +87,13 @@ def process_extracted_frames(raw_dir, out_dir, discard_dir):
     discard_max_coverage = 0
     total_processing_time = 0.0
 
-    print(f"Processing {len(frame_files)} frames from '{raw_dir}'...\n")
+    total_iterations = len(frame_files) - 2
+    print(f"Processing {len(frame_files)} frames from '{raw_dir}' ({total_iterations} sets total)...\n")
 
-    for idx, i in enumerate(range(len(frame_files) - 2), start=1):
+    # Initialize tqdm progress bar matching frame extraction style
+    pbar = tqdm(total=total_iterations, desc="Processing Frames", unit="frame")
+
+    for idx, i in enumerate(range(total_iterations), start=1):
         file_prev = os.path.join(raw_dir, frame_files[i])
         file_curr = os.path.join(raw_dir, frame_files[i+1])
         file_next = os.path.join(raw_dir, frame_files[i+2])
@@ -181,8 +106,8 @@ def process_extracted_frames(raw_dir, out_dir, discard_dir):
         total_sets += 1
         start_time = time.time()
 
-        # Pipeline now returns only the final frame
-        result_frame = process_frame(
+        # Unpack final result frame and the YOLO crops list
+        result_frame, crops = process_frame(
             frame_prev, frame_curr, frame_next,
             orig_shape=orig_shape,
             blur_size=DEFAULT_BLUR_SIZE,
@@ -190,7 +115,6 @@ def process_extracted_frames(raw_dir, out_dir, discard_dir):
             threshold=DEFAULT_THRESHOLD,
             buffer_size=DEFAULT_BUFFER_SIZE,
             min_cluster_area=MIN_CLUSTER_AREA,
-            merge_dist=MERGE_DISTANCE,
             box_size=CROP_BOX_SIZE
         )
         
@@ -200,21 +124,32 @@ def process_extracted_frames(raw_dir, out_dir, discard_dir):
         coverage_pct = (non_zero_pixels / total_pixels) * 100.0 if total_pixels > 0 else 0.0
 
         if coverage_pct < MIN_MASK_COVERAGE_PCT:
-            print(f"Frame {curr_frame_name} discarded: Coverage {coverage_pct:.2f}% below min.")
             discard_min_coverage += 1
             cv2.imwrite(os.path.join(discard_dir, f"discard_min_{curr_frame_name}"), result_frame)
         elif coverage_pct > MAX_MASK_COVERAGE_PCT:
-            print(f"Frame {curr_frame_name} discarded: Coverage {coverage_pct:.2f}% exceeds max.")
             discard_max_coverage += 1
             cv2.imwrite(os.path.join(discard_dir, f"discard_max_{curr_frame_name}"), result_frame)
         else:
+            base_name = os.path.splitext(curr_frame_name)[0]
             cv2.imwrite(os.path.join(out_dir, f"processed_frame_{idx:06d}.png"), result_frame)
+            
+            # Save individual cluster crops for YOLO
+            for c_idx, crop in enumerate(crops):
+                crop_filename = f"{base_name}_crop_{c_idx}.png"
+                cv2.imwrite(os.path.join(yolo_crops_dir, crop_filename), crop)
+                
             saved_count += 1
 
         total_processing_time += (time.time() - start_time)
+        pbar.update(1)
+
+    pbar.close()
 
     avg_time = (total_processing_time / total_sets) if total_sets > 0 else 0.0
     avg_fps = (1.0 / avg_time) if avg_time > 0 else 0.0
+
+    # Count total cluster crop files saved in the output folder
+    total_cluster_crops = len([name for name in os.listdir(yolo_crops_dir) if os.path.isfile(os.path.join(yolo_crops_dir, name))])
 
     stats_report = f"""
 ==========================================
@@ -223,6 +158,7 @@ PART 2: FRAME PROCESSING STATISTICS REPORT
 Pipeline Name              : {PIPELINE_NAME}
 Total Sets Evaluated       : {total_sets}
 Successfully Saved Frames  : {saved_count}
+Total YOLO Cluster Crops   : {total_cluster_crops}
 ------------------------------------------
 DISCARD BREAKDOWN:
 - Discarded (< Min {MIN_MASK_COVERAGE_PCT}%)   : {discard_min_coverage}
@@ -237,12 +173,12 @@ Average Processing Speed   : {avg_fps:.2f} FPS
     print(stats_report)
 
     csv_headers = [
-        "Pipeline_Name", "Total_Sets_Evaluated", "Successfully_Saved_Frames",
+        "Pipeline_Name", "Total_Sets_Evaluated", "Successfully_Saved_Frames", "Total_YOLO_Cluster_Crops",
         "Discarded_Min_Coverage", "Discarded_Max_Coverage", 
         "Total_Processing_Time_Sec", "Avg_Time_Per_Frame_Sec", "Avg_FPS"
     ]
     csv_row = [
-        PIPELINE_NAME, total_sets, saved_count,
+        PIPELINE_NAME, total_sets, saved_count, total_cluster_crops,
         discard_min_coverage, discard_max_coverage,
         f"{total_processing_time:.4f}", f"{avg_time:.4f}", f"{avg_fps:.2f}"
     ]
@@ -253,4 +189,4 @@ Average Processing Speed   : {avg_fps:.2f} FPS
         writer.writerow(csv_row)
 
 if __name__ == "__main__":
-    process_extracted_frames(RAW_FRAMES_DIR, OUTPUT_DIR, DISCARDED_DIR)
+    process_extracted_frames(RAW_FRAMES_DIR, OUTPUT_DIR, DISCARDED_DIR, YOLO_CROPS_DIR)

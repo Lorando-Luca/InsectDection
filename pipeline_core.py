@@ -24,44 +24,43 @@ def op_blur_and_downscale(image_bgr, blur_size, downscale_ratio):
     return resized
 
 def op_to_grayscale(image_bgr):
+    """Converts a BGR image to grayscale."""
     return cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
 
-def op_absolute_intensity_difference(gray_curr, gray_prev):
-    return cv2.absdiff(gray_curr, gray_prev)
+def op_get_green_mask(image_bgr):
+    """
+    Finds bright green pixels in the color frame and creates a binary mask 
+    (White where green is detected, Black elsewhere).
+    """
+    hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
+    
+    lower_green = np.array([40, 50, 50])
+    upper_green = np.array([85, 255, 255])
+    
+    green_mask = cv2.inRange(hsv, lower_green, upper_green)
+    return green_mask
 
-def op_motion_likelihood(gray_prev, gray_curr, gray_next):
-    delta_B_k = cv2.absdiff(gray_curr, gray_prev)
-    delta_B_k_plus_1 = cv2.absdiff(gray_next, gray_curr)
+def op_absolute_intensity_difference(curr_gray, prev_gray):
+    return cv2.absdiff(curr_gray, prev_gray)
+
+def op_motion_likelihood(prev_gray, curr_gray, next_gray):
+    delta_B_k = cv2.absdiff(curr_gray, prev_gray)
+    delta_B_k_plus_1 = cv2.absdiff(next_gray, curr_gray)
     return cv2.add(delta_B_k, delta_B_k_plus_1)
 
 def op_create_buffered_mask(feature_map, threshold, buffer_size, target_shape):
+    """Thresholds the feature map and dilates it using buffer_size, then upscales to target_shape."""
     _, mask = cv2.threshold(feature_map, threshold, 255, cv2.THRESH_BINARY)
     kernel = np.ones((buffer_size, buffer_size), np.uint8)
     binary_mask = cv2.dilate(mask, kernel, iterations=1)
     upscaled_mask = cv2.resize(binary_mask, (target_shape[1], target_shape[0]), interpolation=cv2.INTER_NEAREST)
     return upscaled_mask
 
-def op_remove_green_from_mask(binary_mask, frame_bgr):
-    """
-    Finds bright green pixels in the original color frame and 
-    removes them from the binary motion mask so they are not clustered.
-    """
-    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-    
-    # Define range for bright green in OpenCV HSV
-    lower_green = np.array([40, 50, 50])
-    upper_green = np.array([85, 255, 255])
-    
-    # Identify where the green is
-    green_mask = cv2.inRange(hsv, lower_green, upper_green)
-    
-    # Subtract the green areas from the motion mask
-    cleaned_mask = binary_mask.copy()
-    cleaned_mask[green_mask > 0] = 0
-    
-    return cleaned_mask, green_mask
-
 def op_cluster_and_box_mask(binary_mask, min_area, merge_dist, box_size):
+    """
+    Clusters the mask, merges nearby centroids based on merge_dist, 
+    and returns the drawn mask, debug mask, and bounding boxes.
+    """
     num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(binary_mask, connectivity=4)
     valid_centroids = []
     
@@ -71,6 +70,7 @@ def op_cluster_and_box_mask(binary_mask, min_area, merge_dist, box_size):
             continue
         valid_centroids.append((int(centroids[i][0]), int(centroids[i][1])))
         
+    # --- CENTROID MERGING ---
     merged_centroids = []
     for cx, cy in valid_centroids:
         merged = False
@@ -92,89 +92,120 @@ def op_cluster_and_box_mask(binary_mask, min_area, merge_dist, box_size):
     new_mask = np.zeros((height, width), dtype=np.uint8)
     half_box = box_size // 2
     
+    bboxes = []
     for cX, cY in merged_centroids:
         startX = max(0, cX - half_box)
         startY = max(0, cY - half_box)
         endX = min(width, cX + half_box)
         endY = min(height, cY + half_box)
-        cv2.rectangle(new_mask, (startX, startY), (endX, endY), 255, -1)
         
-    return new_mask, debug_mask
+        cv2.rectangle(new_mask, (startX, startY), (endX, endY), 255, -1)
+        bboxes.append((startX, startY, endX, endY))
+        
+    return new_mask, debug_mask, bboxes
 
 def op_apply_mask_to_frame(frame_bgr, final_mask):
     return cv2.bitwise_and(frame_bgr, frame_bgr, mask=final_mask)
 
-# ==========================================
-# HELPER FOR PIPELINES
-# ==========================================
-def get_processed_gray(frame, blur_size, downscale_ratio):
-    bgr_blurred = op_blur_and_downscale(frame, blur_size, downscale_ratio)
-    return op_to_grayscale(bgr_blurred)
 
 # ==========================================
 # PREPROCESS PIPELINE (3-FRAME LIKELIHOOD - DEFAULT)
 # ==========================================
 
 def process_frame(frame_prev, frame_curr, frame_next, orig_shape, 
-                  blur_size=5, downscale_ratio=0.75, threshold=45, buffer_size=20,
-                  min_cluster_area=2025, merge_dist=100, box_size=150):
+                  blur_size=5, downscale_ratio=0.75, threshold=75, buffer_size=20,
+                  min_cluster_area=1000, merge_dist=100, box_size=150):
     
-    # 1. Blur and Grayscale
-    gray_prev = get_processed_gray(frame_prev, blur_size, downscale_ratio)
-    gray_curr = get_processed_gray(frame_curr, blur_size, downscale_ratio)
-    gray_next = get_processed_gray(frame_next, blur_size, downscale_ratio)
+    # 1. Blur and Downscale
+    blur_prev = op_blur_and_downscale(frame_prev, blur_size, downscale_ratio)
+    blur_curr = op_blur_and_downscale(frame_curr, blur_size, downscale_ratio)
+    blur_next = op_blur_and_downscale(frame_next, blur_size, downscale_ratio)
     
-    # 2. Motion Likelihood and Base Mask
+    target_shape = blur_curr.shape[:2]
+    
+    # 2. Convert to Grayscale
+    gray_prev = op_to_grayscale(blur_prev)
+    gray_curr = op_to_grayscale(blur_curr)
+    gray_next = op_to_grayscale(blur_next)
+    
+    # 3. Motion Likelihood
     likelihood = op_motion_likelihood(gray_prev, gray_curr, gray_next)
-    base_mask = op_create_buffered_mask(likelihood, threshold, buffer_size, orig_shape)
     
-    # 3. Remove green areas from the mask BEFORE clustering
-    clean_mask, _ = op_remove_green_from_mask(base_mask, frame_curr)
+    # 4. Extract Green Mask and Combine with motion map before thresholding
+    green_mask = op_get_green_mask(blur_curr)
+    clean_likelihood = likelihood.copy()
+    clean_likelihood[green_mask > 0] = 0
     
-    # 4. Cluster on the cleaned mask
-    clustered_mask, debug_mask = op_cluster_and_box_mask(
-        clean_mask, 
-        min_area=min_cluster_area, 
-        merge_dist=merge_dist, 
-        box_size=box_size
+    # 5. Threshold to binary motion mask
+    _, motion_binary_mask = cv2.threshold(clean_likelihood, threshold, 255, cv2.THRESH_BINARY)
+    
+    # 6. Dilate to buffer size & upscale
+    base_mask = op_create_buffered_mask(motion_binary_mask, 0, buffer_size, target_shape)
+    
+    # 7. Cluster, merge centroids, and get bounding boxes
+    clustered_mask, debug_mask, bboxes = op_cluster_and_box_mask(
+        base_mask, min_area=min_cluster_area, merge_dist=merge_dist, box_size=box_size
     )
     
-    # 5. Apply the final mask to the untouched original frame (keeps all normal color)
-    result_frame = op_apply_mask_to_frame(frame_curr, clustered_mask)
+    # 8. Apply final mask to original color frame
+    result_frame = op_apply_mask_to_frame(blur_curr, clustered_mask)
     
-    return result_frame
+    # 9. Extract isolated cluster crops for YOLO (Grayscale)
+    crops = []
+    for (startX, startY, endX, endY) in bboxes:
+        crop = gray_curr[startY:endY, startX:endX]
+        crops.append(crop)
+    
+    return result_frame, crops
+
 
 # ==========================================
 # PREPROCESS PIPELINE (2-FRAME ABSOLUTE INTENSITY DIFFERENCE)
 # ==========================================
 
 def process_frame_absolute(frame_prev, frame_curr, orig_shape, 
-                           blur_size=5, downscale_ratio=0.75, threshold=45, buffer_size=20,
-                           min_cluster_area=2025, merge_dist=100, box_size=150):
+                           blur_size=5, downscale_ratio=0.75, threshold=75, buffer_size=20,
+                           min_cluster_area=1000, merge_dist=100, box_size=150):
     
-    # 1. Blur and Grayscale
-    gray_prev = get_processed_gray(frame_prev, blur_size, downscale_ratio)
-    gray_curr = get_processed_gray(frame_curr, blur_size, downscale_ratio)
+    # 1. Blur and Downscale
+    blur_prev = op_blur_and_downscale(frame_prev, blur_size, downscale_ratio)
+    blur_curr = op_blur_and_downscale(frame_curr, blur_size, downscale_ratio)
     
-    # 2. Motion Likelihood and Base Mask
+    target_shape = blur_curr.shape[:2]
+    
+    # 2. Convert to Grayscale
+    gray_prev = op_to_grayscale(blur_prev)
+    gray_curr = op_to_grayscale(blur_curr)
+    
+    # 3. Motion Difference
     likelihood = op_absolute_intensity_difference(gray_curr, gray_prev)
-    base_mask = op_create_buffered_mask(likelihood, threshold, buffer_size, orig_shape)
     
-    # 3. Remove green areas from the mask BEFORE clustering
-    clean_mask, _ = op_remove_green_from_mask(base_mask, frame_curr)
+    # 4. Extract Green Mask and Combine before thresholding
+    green_mask = op_get_green_mask(blur_curr)
+    clean_likelihood = likelihood.copy()
+    clean_likelihood[green_mask > 0] = 0
     
-    # 4. Cluster on the cleaned mask
-    clustered_mask, debug_mask = op_cluster_and_box_mask(
-        clean_mask, 
-        min_area=min_cluster_area, 
-        merge_dist=merge_dist, 
-        box_size=box_size
+    # 5. Threshold to binary motion mask
+    _, motion_binary_mask = cv2.threshold(clean_likelihood, threshold, 255, cv2.THRESH_BINARY)
+    
+    # 6. Dilate to buffer size & upscale
+    base_mask = op_create_buffered_mask(motion_binary_mask, 0, buffer_size, target_shape)
+    
+    # 7. Cluster, merge centroids, and get bounding boxes
+    clustered_mask, debug_mask, bboxes = op_cluster_and_box_mask(
+        base_mask, min_area=min_cluster_area, merge_dist=merge_dist, box_size=box_size
     )
     
-    # 5. Apply the final mask to the untouched original frame (keeps all normal color)
-    result_frame = op_apply_mask_to_frame(frame_curr, clustered_mask)
+    # 8. Apply final mask to original color frame
+    result_frame = op_apply_mask_to_frame(blur_curr, clustered_mask)
     
-    return result_frame
+    # 9. Extract isolated cluster crops for YOLO (Grayscale)
+    crops = []
+    for (startX, startY, endX, endY) in bboxes:
+        crop = gray_curr[startY:endY, startX:endX]
+        crops.append(crop)
+    
+    return result_frame, crops
 
 
 # ==========================================
@@ -197,10 +228,6 @@ def setup_folder(folder_path):
                 print(f"Failed to delete {file_path}. Reason: {e}")
 
 def run_pipeline_test(input_dir, output_dir, save_intermediate=True):
-    """
-    Runs the pipeline steps individually and optionally saves subframes.
-    Also calculates and prints the total inference time.
-    """
     if save_intermediate:
         setup_folder(output_dir)
 
@@ -221,61 +248,80 @@ def run_pipeline_test(input_dir, output_dir, save_intermediate=True):
     frame_curr = cv2.imread(os.path.join(input_dir, frame_files[1]))
     frame_next = cv2.imread(os.path.join(input_dir, frame_files[2]))
 
-    orig_shape = frame_curr.shape[:2]
-
-    # Pipeline Parameters
     blur_size = 5
-    downscale_ratio = 0.75
+    downscale_ratio = 0.60
     threshold = 45
     buffer_size = 20
-    min_cluster_area = 2025
+    min_cluster_area = 750
     merge_dist = 100
     box_size = 150
 
     print("Starting pipeline test execution...")
-    
-    # START TIMER
     start_time = time.perf_counter()
 
-    # 1. Grayscale & Blur
-    gray_prev = get_processed_gray(frame_prev, blur_size, downscale_ratio)
-    gray_curr = get_processed_gray(frame_curr, blur_size, downscale_ratio)
-    gray_next = get_processed_gray(frame_next, blur_size, downscale_ratio)
+    # 1. Blur and Downscale
+    blur_prev = op_blur_and_downscale(frame_prev, blur_size, downscale_ratio)
+    blur_curr = op_blur_and_downscale(frame_curr, blur_size, downscale_ratio)
+    blur_next = op_blur_and_downscale(frame_next, blur_size, downscale_ratio)
+    target_shape = blur_curr.shape[:2]
     
     if save_intermediate:
-        cv2.imwrite(os.path.join(output_dir, "01_grayscale_curr.png"), gray_curr)
+        cv2.imwrite(os.path.join(output_dir, "01_blur_downscale_curr.png"), blur_curr)
 
-    # 2. Motion Likelihood
+    # 2. Convert to Grayscale
+    gray_prev = op_to_grayscale(blur_prev)
+    gray_curr = op_to_grayscale(blur_curr)
+    gray_next = op_to_grayscale(blur_next)
+    
+    if save_intermediate:
+        cv2.imwrite(os.path.join(output_dir, "02_grayscale_curr.png"), gray_curr)
+
+    # 3. Motion Likelihood Calculation
     likelihood = op_motion_likelihood(gray_prev, gray_curr, gray_next)
     if save_intermediate:
-        cv2.imwrite(os.path.join(output_dir, "02_motion_likelihood.png"), likelihood)
+        cv2.imwrite(os.path.join(output_dir, "03_motion_likelihood.png"), likelihood)
 
-    # 3. Base Mask Creation
-    base_mask = op_create_buffered_mask(likelihood, threshold, buffer_size, orig_shape)
+    # 4. Extract Green Mask and Combine with Likelihood Map BEFORE Binary Conversion
+    green_mask = op_get_green_mask(blur_curr)
+    clean_likelihood = likelihood.copy()
+    clean_likelihood[green_mask > 0] = 0
+    
     if save_intermediate:
-        cv2.imwrite(os.path.join(output_dir, "03_base_motion_mask.png"), base_mask)
+        cv2.imwrite(os.path.join(output_dir, "04_green_pixels_detected.png"), green_mask)
+        cv2.imwrite(os.path.join(output_dir, "05_likelihood_minus_green.png"), clean_likelihood)
 
-    # 4. Remove Green FROM THE MASK
-    clean_mask, green_mask_only = op_remove_green_from_mask(base_mask, frame_curr)
+    # 5. Threshold to Binary Motion Mask AFTER Combination
+    _, motion_binary_mask = cv2.threshold(clean_likelihood, threshold, 255, cv2.THRESH_BINARY)
     if save_intermediate:
-        cv2.imwrite(os.path.join(output_dir, "04_green_pixels_detected.png"), green_mask_only)
-        cv2.imwrite(os.path.join(output_dir, "05_mask_minus_green.png"), clean_mask)
+        cv2.imwrite(os.path.join(output_dir, "06_threshold_binary_mask.png"), motion_binary_mask)
 
-    # 5. Cluster and Box Mask
-    clustered_mask, debug_mask = op_cluster_and_box_mask(
-        clean_mask, min_area=min_cluster_area, merge_dist=merge_dist, box_size=box_size
+    # 6. Dilate to Buffer Size / Upscale
+    base_mask = op_create_buffered_mask(motion_binary_mask, 0, buffer_size, target_shape)
+    if save_intermediate:
+        cv2.imwrite(os.path.join(output_dir, "07_buffered_mask.png"), base_mask)
+
+    # 7. Cluster, Merge Centroids, and get Bounding Boxes
+    clustered_mask, debug_mask, bboxes = op_cluster_and_box_mask(
+        base_mask, min_area=min_cluster_area, merge_dist=merge_dist, box_size=box_size
     )
+    
     if save_intermediate:
-        cv2.imwrite(os.path.join(output_dir, "06_clustered_mask.png"), clustered_mask)
-        cv2.imwrite(os.path.join(output_dir, "06_debug_centroids.png"), debug_mask)
+        cv2.imwrite(os.path.join(output_dir, "08_centroids.png"), debug_mask)
+        cv2.imwrite(os.path.join(output_dir, "08_clustered_mask.png"), clustered_mask)
 
-    # 6. Apply Final Mask to Original Frame
-    result_frame = op_apply_mask_to_frame(frame_curr, clustered_mask)
+    # 8. Apply Final Mask to Color Frame
+    result_frame = op_apply_mask_to_frame(blur_curr, clustered_mask)
     if save_intermediate:
-        cv2.imwrite(os.path.join(output_dir, "07_final_result.png"), result_frame)
-        print(f"All intermediate frames successfully saved to: '{output_dir}'")
+        cv2.imwrite(os.path.join(output_dir, "09_final_result.png"), result_frame)
         
-    # END TIMER
+        # 9. Save separated cluster crops for YOLO (Grayscale)
+        for idx, (startX, startY, endX, endY) in enumerate(bboxes):
+            crop = gray_curr[startY:endY, startX:endX]
+            cv2.imwrite(os.path.join(output_dir, f"10_yolo_crop_gray_{idx}.png"), crop)
+        print(f"Total cluster found {idx+1}")
+            
+        print(f"All intermediate frames and {len(bboxes)} grayscale cluster crops successfully saved to: '{output_dir}'")
+        
     end_time = time.perf_counter()
     inference_time_ms = (end_time - start_time) * 1000.0
     
@@ -289,5 +335,4 @@ if __name__ == "__main__":
     INPUT_DIR = os.path.join("PipelineTest", "TestFrames")
     OUTPUT_DIR = os.path.join("PipelineTest", "PipelineTestRes")
     
-    # Run the test, saving all intermediate frames (e.g., "07_final_result.png")
     run_pipeline_test(INPUT_DIR, OUTPUT_DIR, save_intermediate=True)

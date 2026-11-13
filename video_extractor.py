@@ -2,7 +2,7 @@ import cv2
 import os
 import shutil
 from tqdm import tqdm
-from frames_processor import DISCARDED_DIR, OUTPUT_DIR, process_extracted_frames
+from frames_processor import DISCARDED_DIR, OUTPUT_DIR,YOLO_CROPS_DIR, process_extracted_frames
 
 # ==========================================
 # GLOBAL CONFIGURATION PARAMETERS (PART 1)
@@ -12,8 +12,8 @@ RAW_FRAMES_DIR = "RawExtractedFrames"
 
 # --- PARAMETERS ---
 START_TIME_SEC = 5.0          # Where to start extracting (in seconds)
-DURATION_SEC = 1            # Set to 0 to extract all remaining frames until end of video
-TARGET_FPS = 30.0             # Desired frames per second for extraction
+DURATION_SEC = 10            # Set to 0 to extract all remaining frames until end of video
+TARGET_FPS = 20.0             # Desired frames per second for extraction
 # ==========================================
 
 def setup_folder(folder_path):
@@ -54,7 +54,7 @@ def extract_raw_frames(video_path, output_dir, target_fps, start_time, duration_
         cap.set(cv2.CAP_PROP_POS_MSEC, start_time * 1000.0)
         print(f"Skipping to start time: {start_time} seconds...")
 
-    starting_frame_index = int(start_time * original_fps)
+    starting_frame_index = 0
     
     # Calculate target frames to extract and maximum iterations needed
     if duration_sec > 0.0:
@@ -102,4 +102,4 @@ if __name__ == "__main__":
     print(f"--- STARTING PART 2: FRAME PROCESSING ---")
     
     # Process extracted frames using directories from runner.py
-    process_extracted_frames(RAW_FRAMES_DIR, OUTPUT_DIR, DISCARDED_DIR)
+    process_extracted_frames(RAW_FRAMES_DIR, OUTPUT_DIR, DISCARDED_DIR, YOLO_CROPS_DIR)
