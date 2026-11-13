@@ -1,9 +1,9 @@
 import cv2
 import os
 import shutil
-import numpy as np
 import time
 import csv
+from pipeline_core import process_frame, process_frame_absolute
 
 # ==========================================
 # GLOBAL CONFIGURATION PARAMETERS
@@ -23,17 +23,17 @@ STATS_FILE = os.path.join(PROCESSED_FRAMES_DIR, "processing_stats.csv")
 
 PIPELINE_NAME = "3-Frame Motion Likelihood (t-1, t, t+1)"
 
-# 2 frame  Parameters
-# DEFAULT_BLUR_SIZE = 5                           
-# DEFAULT_DOWNSCALE_RATIO = 0.75   
-# DEFAULT_THRESHOLD = 20          
-# DEFAULT_BUFFER_SIZE = 15        
-
-# 3 frame
-DEFAULT_BLUR_SIZE = 5                           
+# 3 frame parameters
+DEFAULT_BLUR_SIZE = 5                               
 DEFAULT_DOWNSCALE_RATIO = 0.75   
-DEFAULT_THRESHOLD = 40          
-DEFAULT_BUFFER_SIZE = 15      
+DEFAULT_THRESHOLD = 45          
+DEFAULT_BUFFER_SIZE = 20    
+
+# --- CLUSTERING PARAMETERS ---
+MIN_CLUSTER_SIDE = 45                     
+MIN_CLUSTER_AREA = MIN_CLUSTER_SIDE ** 2  
+MERGE_DISTANCE = 100                      
+CROP_BOX_SIZE = 150                       
 
 # --- COVERAGE THRESHOLD PARAMETERS ---
 MIN_MASK_COVERAGE_PCT = 0.0   
@@ -57,85 +57,10 @@ def setup_folder(folder_path):
             except Exception as e:
                 print(f"Failed to delete {file_path}. Reason: {e}")
 
-
 # ==========================================
-# ISOLATED DEDICATED FUNCTIONS
-# ==========================================
-
-def op_blur_and_downscale(image, blur_size, downscale_ratio):
-    """
-    Operation: Blurring and Downscaling.
-    Downscales the image, converts to grayscale, and applies Gaussian Blur 
-    unless blur_size is 0 or less.
-    """
-    h, w = image.shape[:2]
-    new_w = int(w * downscale_ratio)
-    new_h = int(h * downscale_ratio)
-    
-    if blur_size > 0:
-        b_size = blur_size + 1 if blur_size % 2 == 0 else blur_size
-        work_image = cv2.GaussianBlur(image, (b_size, b_size), 0)
-    else:
-        work_image = image
-        
-    resized = cv2.resize(work_image, (new_w, new_h))
-    gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
-    return gray
-
-
-def op_absolute_intensity_difference(gray_curr, gray_prev):
-    """Operation: Absolute Intensity Difference between pixels (t and t-1)."""
-    return cv2.absdiff(gray_curr, gray_prev)
-
-
-def op_create_buffered_mask(feature_map, threshold, buffer_size, target_shape):
-    """Operation: Creation of the Mask."""
-    _, mask = cv2.threshold(feature_map, threshold, 255, cv2.THRESH_BINARY)
-    kernel = np.ones((buffer_size, buffer_size), np.uint8)
-    binary_mask = cv2.dilate(mask, kernel, iterations=1)
-    
-    upscaled_mask = cv2.resize(binary_mask, (target_shape[1], target_shape[0]), interpolation=cv2.INTER_NEAREST)
-    return upscaled_mask
-
-
-def op_apply_mask_to_frame(frame_bgr, upscaled_mask):
-    """Applies the binary mask to a full-resolution BGR frame."""
-    return cv2.bitwise_and(frame_bgr, frame_bgr, mask=upscaled_mask)
-
-
-def op_motion_likelihood(gray_prev, gray_curr, gray_next):
-    """Operation: Method 1 Motion Likelihood Equations (t-1, t, t+1)."""
-    delta_B_k = cv2.absdiff(gray_curr, gray_prev)
-    delta_B_k_plus_1 = cv2.absdiff(gray_next, gray_curr)
-    return cv2.add(delta_B_k, delta_B_k_plus_1)
-
-
-# ==========================================
-# PREPROCESS PIPELINE (3-FRAME LIKELIHOOD)
-# ==========================================
-
-def preprocess_pipeline(frame_prev, frame_curr, frame_next, orig_shape, blur_size=5, downscale_ratio=0.5, threshold=40, buffer_size=15):
-    gray_prev = op_blur_and_downscale(frame_prev, blur_size, downscale_ratio)
-    gray_curr = op_blur_and_downscale(frame_curr, blur_size, downscale_ratio)
-    gray_next = op_blur_and_downscale(frame_next, blur_size, downscale_ratio)
-    
-    likelihood = op_motion_likelihood(gray_prev, gray_curr, gray_next)
-    
-    # likelihood = op_absolute_intensity_difference(gray_prev, gray_curr)
-    mask = op_create_buffered_mask(likelihood, threshold, buffer_size, orig_shape)
-    result_frame = op_apply_mask_to_frame(frame_curr, mask)
-    
-    return mask, result_frame
-
-
-# ==========================================
-# TEST FUNCTION: ISOLATED PARAMETER TESTING (USES TestRes/TestFrames)
+# TEST FUNCTION: ISOLATED PARAMETER TESTING 
 # ==========================================
 def run_isolated_parameter_test(param_to_test="blur_size", test_values=[0, 5, 6, 10]):
-    """
-    Runs isolated parameter testing specifically using base test frames from 
-    TEST_FRAMES_DIR ('TestRes/TestFrames') and outputs to TEST_OUTPUT_DIR.
-    """
     print(f"\n==========================================")
     print(f"STARTING ISOLATED PARAMETER TEST")
     print(f"==========================================")
@@ -151,7 +76,6 @@ def run_isolated_parameter_test(param_to_test="blur_size", test_values=[0, 5, 6,
 
     if frame_prev is None or frame_curr is None or frame_next is None:
         print(f"Error: Could not load real test frames from '{TEST_FRAMES_DIR}'.")
-        print(f"Ensure base_test_frame1.png, base_test_frame2.png, and base_test_frame3.png exist inside '{TEST_FRAMES_DIR}'.")
         return
 
     orig_shape = frame_curr.shape[:2]
@@ -164,18 +88,26 @@ def run_isolated_parameter_test(param_to_test="blur_size", test_values=[0, 5, 6,
             "blur_size": DEFAULT_BLUR_SIZE,
             "downscale_ratio": DEFAULT_DOWNSCALE_RATIO,
             "threshold": DEFAULT_THRESHOLD,
-            "buffer_size": DEFAULT_BUFFER_SIZE
+            "buffer_size": DEFAULT_BUFFER_SIZE,
+            "min_cluster_area": MIN_CLUSTER_AREA,
+            "merge_dist": MERGE_DISTANCE,
+            "box_size": CROP_BOX_SIZE
         }
         current_params[param_to_test] = val
 
         print(f"Testing {param_to_test} = {val}...")
-        mask, res_frame = preprocess_pipeline(
+        
+        # Pipeline now returns only the result_frame
+        res_frame = process_frame(
             frame_prev, frame_curr, frame_next,
             orig_shape=orig_shape,
             blur_size=current_params["blur_size"],
             downscale_ratio=current_params["downscale_ratio"],
             threshold=current_params["threshold"],
-            buffer_size=current_params["buffer_size"]
+            buffer_size=current_params["buffer_size"],
+            min_cluster_area=current_params["min_cluster_area"],
+            merge_dist=current_params["merge_dist"],
+            box_size=current_params["box_size"]
         )
 
         if res_frame is not None:
@@ -186,8 +118,6 @@ def run_isolated_parameter_test(param_to_test="blur_size", test_values=[0, 5, 6,
 
             file_path = os.path.join(TEST_OUTPUT_DIR, f"test_{param_to_test}_{val}.png")
             cv2.imwrite(file_path, display_img)
-            print(f" -> Saved image: {file_path}")
-
             processed_results.append(display_img)
 
     if processed_results:
@@ -199,18 +129,14 @@ def run_isolated_parameter_test(param_to_test="blur_size", test_values=[0, 5, 6,
             resized_results.append(cv2.resize(img, (target_width, target_height)))
 
         comparison_grid = cv2.hconcat(resized_results)
-        grid_filename = f"comparison_grid_{param_to_test}.png"
-        grid_path = os.path.join(TEST_OUTPUT_DIR, grid_filename)
+        grid_path = os.path.join(TEST_OUTPUT_DIR, f"comparison_grid_{param_to_test}.png")
         cv2.imwrite(grid_path, comparison_grid)
-
         print(f"\nParameter test finished! Outputs saved inside '{TEST_OUTPUT_DIR}/'.\n")
 
-
 # ==========================================
-# MAIN BATCH PROCESSING PIPELINE (USES RawExtractedFrames)
+# MAIN BATCH PROCESSING PIPELINE
 # ==========================================
 def process_extracted_frames(raw_dir, out_dir, discard_dir):
-    """Processes all raw frames inside RawExtractedFrames into ProcessedFrames/ structure."""
     print(f"==========================================")
     print(f"STARTING FULL BATCH FRAME PIPELINE")
     print(f"==========================================")
@@ -253,27 +179,32 @@ def process_extracted_frames(raw_dir, out_dir, discard_dir):
 
         curr_frame_name = frame_files[i+1]
         total_sets += 1
-
         start_time = time.time()
 
-        mask, result_frame = preprocess_pipeline(
+        # Pipeline now returns only the final frame
+        result_frame = process_frame(
             frame_prev, frame_curr, frame_next,
             orig_shape=orig_shape,
             blur_size=DEFAULT_BLUR_SIZE,
             downscale_ratio=DEFAULT_DOWNSCALE_RATIO,
             threshold=DEFAULT_THRESHOLD,
-            buffer_size=DEFAULT_BUFFER_SIZE
+            buffer_size=DEFAULT_BUFFER_SIZE,
+            min_cluster_area=MIN_CLUSTER_AREA,
+            merge_dist=MERGE_DISTANCE,
+            box_size=CROP_BOX_SIZE
         )
-
-        non_zero_pixels = cv2.countNonZero(mask)
+        
+        # Calculate coverage by checking non-zero pixels in the masked output frame
+        gray_result = cv2.cvtColor(result_frame, cv2.COLOR_BGR2GRAY)
+        non_zero_pixels = cv2.countNonZero(gray_result)
         coverage_pct = (non_zero_pixels / total_pixels) * 100.0 if total_pixels > 0 else 0.0
 
         if coverage_pct < MIN_MASK_COVERAGE_PCT:
-            print(f"Frame {curr_frame_name} discarded: Coverage {coverage_pct:.2f}% below min ({MIN_MASK_COVERAGE_PCT}%).")
+            print(f"Frame {curr_frame_name} discarded: Coverage {coverage_pct:.2f}% below min.")
             discard_min_coverage += 1
             cv2.imwrite(os.path.join(discard_dir, f"discard_min_{curr_frame_name}"), result_frame)
         elif coverage_pct > MAX_MASK_COVERAGE_PCT:
-            print(f"Frame {curr_frame_name} discarded: Coverage {coverage_pct:.2f}% exceeds max ({MAX_MASK_COVERAGE_PCT}%).")
+            print(f"Frame {curr_frame_name} discarded: Coverage {coverage_pct:.2f}% exceeds max.")
             discard_max_coverage += 1
             cv2.imwrite(os.path.join(discard_dir, f"discard_max_{curr_frame_name}"), result_frame)
         else:
@@ -321,12 +252,5 @@ Average Processing Speed   : {avg_fps:.2f} FPS
         writer.writerow(csv_headers)
         writer.writerow(csv_row)
 
-    print(f"Statistics successfully exported to '{STATS_FILE}'.")
-
-
 if __name__ == "__main__":
-    # 1. Run parameter test on TestRes/TestFrames
-    # run_isolated_parameter_test(param_to_test="blur_size", test_values=[0, 5, 6, 10])
-
-    # 2. Run full pipeline batch processing on RawExtractedFrames
     process_extracted_frames(RAW_FRAMES_DIR, OUTPUT_DIR, DISCARDED_DIR)

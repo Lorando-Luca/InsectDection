@@ -2,8 +2,7 @@ import cv2
 import os
 import shutil
 from tqdm import tqdm
-
-from frame_processing import DISCARDED_DIR, OUTPUT_DIR, process_extracted_frames
+from frames_processor import DISCARDED_DIR, OUTPUT_DIR, process_extracted_frames
 
 # ==========================================
 # GLOBAL CONFIGURATION PARAMETERS (PART 1)
@@ -13,7 +12,7 @@ RAW_FRAMES_DIR = "RawExtractedFrames"
 
 # --- PARAMETERS ---
 START_TIME_SEC = 5.0          # Where to start extracting (in seconds)
-DURATION_SEC = 2            # Set to 0 to extract all remaining frames until end of video
+DURATION_SEC = 1            # Set to 0 to extract all remaining frames until end of video
 TARGET_FPS = 30.0             # Desired frames per second for extraction
 # ==========================================
 
@@ -85,7 +84,8 @@ def extract_raw_frames(video_path, output_dir, target_fps, start_time, duration_
             break
 
         if frame_index % interval == 0:
-            curr_frame_id = starting_frame_index + frame_index
+            # Name sequentially starting from 1
+            curr_frame_id = extracted_count + 1
             filename = os.path.join(output_dir, f"frame_{curr_frame_id:06d}.png")
             cv2.imwrite(filename, frame)
             extracted_count += 1
@@ -100,4 +100,6 @@ def extract_raw_frames(video_path, output_dir, target_fps, start_time, duration_
 if __name__ == "__main__":
     extract_raw_frames(VIDEO_FILE, RAW_FRAMES_DIR, TARGET_FPS, START_TIME_SEC, DURATION_SEC)
     print(f"--- STARTING PART 2: FRAME PROCESSING ---")
+    
+    # Process extracted frames using directories from runner.py
     process_extracted_frames(RAW_FRAMES_DIR, OUTPUT_DIR, DISCARDED_DIR)
