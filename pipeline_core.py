@@ -47,6 +47,8 @@ def op_motion_likelihood(prev_gray, curr_gray, next_gray):
     delta_B_k_plus_1 = cv2.absdiff(next_gray, curr_gray)
     return cv2.add(delta_B_k, delta_B_k_plus_1)
 
+
+#CHECK if remove threashold if checkc 3 mode mlogic
 def op_create_buffered_mask(feature_map, threshold, buffer_size, target_shape):
     _, mask = cv2.threshold(feature_map, threshold, 255, cv2.THRESH_BINARY)
     close_kernel = np.ones((5, 5), np.uint8)
@@ -233,7 +235,7 @@ def run_pipeline_test(input_dir, output_dir, save_intermediate=True):
         cv2.imwrite(os.path.join(output_dir, "04_green_pixels_detected.png"), green_mask)
         cv2.imwrite(os.path.join(output_dir, "05_likelihood_minus_green.png"), clean_mask)
 
-    # --- CHECK HERE: 3-MODE COVERAGE LOGIC (Calculated on clean_mask BEFORE buffering) ---
+    # --- CHECK HERE: 3-MODE COVERAGE LOGIC ---
     non_zero_count = cv2.countNonZero(clean_mask)
     coverage_pct = (non_zero_count / total_target_pixels) * 100.0 if total_target_pixels > 0 else 0.0
     print(f"Motion coverage is {coverage_pct:.1f}%")
@@ -253,7 +255,7 @@ def run_pipeline_test(input_dir, output_dir, save_intermediate=True):
         print(f"--> Mode: LOW MOVEMENT. Using merged centroids and fixed box size ({fixed_box_size}).")
         
         # Buffer the base clean_mask
-        base_mask = op_create_buffered_mask(clean_mask, threshold, buffer_size, target_shape)
+        base_mask = op_create_buffered_mask(clean_mask, 0, buffer_size, target_shape)
         if save_intermediate:
             cv2.imwrite(os.path.join(output_dir, "07_buffered_mask.png"), base_mask)
             
