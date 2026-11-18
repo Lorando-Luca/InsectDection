@@ -12,7 +12,7 @@ RAW_FRAMES_DIR = "RawExtractedFrames"
 
 # --- PARAMETERS ---
 START_TIME_SEC = 120        # Where to start extracting (in seconds)
-DURATION_SEC = 15           # Set to 0 to extract all remaining frames until end of video
+DURATION_SEC = 10          # Set to 0 to extract all remaining frames until end of video
 TARGET_FPS = 20.0             # Desired frames per second for extraction
 # ==========================================
 

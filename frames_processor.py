@@ -4,8 +4,7 @@ import shutil
 import time
 import csv
 from tqdm import tqdm
-from pipeline_core import process_frame, process_frame_absolute
-
+from pipeline_core import process_frame
 # ==========================================
 # GLOBAL CONFIGURATION PARAMETERS
 # ==========================================

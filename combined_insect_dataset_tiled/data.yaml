@@ -1,6 +1,0 @@
-path: C:\Users\lucal\Documents\InsectDection\combined_insect_dataset_tiled
-train: images
-val: images
-
-names:
-  0: insect

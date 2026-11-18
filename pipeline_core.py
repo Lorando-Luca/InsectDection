@@ -11,6 +11,16 @@ import time
 LOW_COVERAGE_PCT = 0.1
 HIGH_COVERAGE_PCT = 50.0
 
+DEFAULT_BLUR_SIZE = 5
+DEFAULT_DOWNSCALE_RATIO = 0.75
+DEFAULT_THRESHOLD = 40
+DEFAULT_BUFFER_SIZE = 25
+MIN_CLUSTER_AREA = 1000
+MERGE_DIST = 120
+CROP_PADDING = 30
+MIN_BOX_SIZE = 100
+MAX_MASK_COVERAGE_PCT = HIGH_COVERAGE_PCT
+
 # ==========================================
 # ISOLATED DEDICATED FUNCTIONS
 # ==========================================
@@ -47,8 +57,6 @@ def op_motion_likelihood(prev_gray, curr_gray, next_gray):
     delta_B_k_plus_1 = cv2.absdiff(next_gray, curr_gray)
     return cv2.add(delta_B_k, delta_B_k_plus_1)
 
-
-#CHECK if remove threashold if checkc 3 mode mlogic
 def op_create_buffered_mask(feature_map, threshold, buffer_size, target_shape):
     _, mask = cv2.threshold(feature_map, threshold, 255, cv2.THRESH_BINARY)
     close_kernel = np.ones((5, 5), np.uint8)
@@ -63,7 +71,6 @@ def op_cluster_and_box_mask(binary_mask, min_area, merge_dist, padding=30, min_b
     Clusters the mask, merges nearby centroids, and draws bounding boxes.
     Uses connectivity=8 to prevent blocky/upscaled masks from splitting at diagonal corners.
     """
-    # CHANGED: connectivity=8 recognizes diagonal connections in blocky upscaled masks
     num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(binary_mask, connectivity=8)
     valid_components = []
     
@@ -145,6 +152,111 @@ def op_cluster_and_box_mask(binary_mask, min_area, merge_dist, padding=30, min_b
     
 def op_apply_mask_to_frame(frame_bgr, final_mask):
     return cv2.bitwise_and(frame_bgr, frame_bgr, mask=final_mask)
+
+# ==========================================
+# PRODUCTION INFERENCE FUNCTION
+# ==========================================
+def process_frame(
+    frame_prev, frame_curr, frame_next,
+    orig_shape=None,
+    blur_size=DEFAULT_BLUR_SIZE,
+    downscale_ratio=DEFAULT_DOWNSCALE_RATIO,
+    threshold=DEFAULT_THRESHOLD,
+    buffer_size=DEFAULT_BUFFER_SIZE,
+    min_cluster_area=MIN_CLUSTER_AREA,
+    merge_dist=MERGE_DIST,
+    padding=CROP_PADDING,
+    min_box_size=MIN_BOX_SIZE,
+    max_coverage_pct=MAX_MASK_COVERAGE_PCT
+):
+    """
+    Runs the 3-mode motion detection pipeline in-memory without saving any images.
+    Returns (result_frame, crops) where crops is a list of grayscale ROI numpy arrays.
+    """
+    blur_prev = op_blur_and_downscale(frame_prev, blur_size, downscale_ratio)
+    blur_curr = op_blur_and_downscale(frame_curr, blur_size, downscale_ratio)
+    blur_next = op_blur_and_downscale(frame_next, blur_size, downscale_ratio)
+    
+    target_shape = blur_curr.shape[:2]
+    total_target_pixels = target_shape[0] * target_shape[1]
+
+    gray_prev = op_to_grayscale(blur_prev)
+    gray_curr = op_to_grayscale(blur_curr)
+    gray_next = op_to_grayscale(blur_next)
+
+    likelihood = op_motion_likelihood(gray_prev, gray_curr, gray_next)
+
+    # Initial threshold
+    _, raw_binary_mask = cv2.threshold(likelihood, threshold, 255, cv2.THRESH_BINARY)
+
+    # Apply green mask and remove green pixels
+    green_mask = op_get_green_mask(blur_curr)
+    clean_mask = raw_binary_mask.copy()
+    clean_mask[green_mask > 0] = 0
+
+    # --- 3-MODE COVERAGE LOGIC ---
+    non_zero_count = cv2.countNonZero(clean_mask)
+    coverage_pct = (non_zero_count / total_target_pixels) * 100.0 if total_target_pixels > 0 else 0.0
+
+    bboxes = []
+    final_mask = None
+
+    if coverage_pct > max_coverage_pct:
+        height, width = target_shape
+        bboxes = [(0, 0, width, height)]
+        final_mask = np.ones((height, width), dtype=np.uint8) * 255
+
+    elif coverage_pct < LOW_COVERAGE_PCT:
+        fixed_box_size = 150
+        low_buffer_size = 30
+        base_mask = op_create_buffered_mask(clean_mask, 0, low_buffer_size, target_shape)
+        final_mask, _, bboxes = op_cluster_and_box_mask(
+            base_mask,
+            min_area=min_cluster_area,
+            merge_dist=merge_dist,
+            fixed_box_size=fixed_box_size
+        )
+
+    else:
+        normal_mode_threshold = 75
+        normal_buffer_size = 15
+        _, updated_raw = cv2.threshold(likelihood, normal_mode_threshold, 255, cv2.THRESH_BINARY)
+        updated_clean = updated_raw.copy()
+        updated_clean[green_mask > 0] = 0
+
+        updated_base_mask = op_create_buffered_mask(updated_clean, 0, normal_buffer_size, target_shape)
+        final_mask, _, bboxes = op_cluster_and_box_mask(
+            updated_base_mask,
+            min_area=min_cluster_area,
+            merge_dist=merge_dist,
+            padding=padding,
+            min_box_size=min_box_size,
+            fixed_box_size=None
+        )
+
+    # Scale outputs to orig_shape if specified and different from processing shape
+    if orig_shape is not None and orig_shape[:2] != target_shape:
+        orig_h, orig_w = orig_shape[:2]
+        scale_x = orig_w / target_shape[1]
+        scale_y = orig_h / target_shape[0]
+
+        upscaled_final_mask = cv2.resize(final_mask, (orig_w, orig_h), interpolation=cv2.INTER_NEAREST)
+        base_frame = frame_curr if frame_curr.shape[:2] == (orig_h, orig_w) else cv2.resize(frame_curr, (orig_w, orig_h))
+        result_frame = op_apply_mask_to_frame(base_frame, upscaled_final_mask)
+
+        #orig_gray = op_to_grayscale(base_frame)
+        crops = []
+        for (startX, startY, endX, endY) in bboxes:
+            sx = max(0, int(startX * scale_x))
+            sy = max(0, int(startY * scale_y))
+            ex = min(orig_w, int(endX * scale_x))
+            ey = min(orig_h, int(endY * scale_y))
+            crops.append(base_frame[sy:ey, sx:ex])
+    else:
+        result_frame = op_apply_mask_to_frame(blur_curr, final_mask)
+        crops = [gray_curr[startY:endY, startX:endX] for (startX, startY, endX, endY) in bboxes]
+
+    return result_frame, crops
 
 # ==========================================
 # TEST FUNCTION
