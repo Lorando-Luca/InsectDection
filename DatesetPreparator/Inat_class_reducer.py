@@ -13,9 +13,6 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 INPUT_JSON = SCRIPT_DIR / "train_mini.json"
 OUTPUT_JSON = SCRIPT_DIR / "train_mini_10perclass.json"
 
-# Exact paths based on your setup:
-# Dataset folder: C:\Users\lucal\OneDrive\Documents\Insect Dection Thesis\DataSet\train_mini
-# SOURCE_IMAGES_DIR must be the PARENT of 'train_mini' because file_name starts with 'train_mini/'
 DATASET_BASE_DIR = Path(r"C:\Users\lucal\OneDrive\Documents\Insect Dection Thesis\DataSet")
 SOURCE_IMAGES_DIR = DATASET_BASE_DIR
 DEST_IMAGES_DIR = DATASET_BASE_DIR / "train_mini_10perclass"
@@ -119,5 +116,5 @@ def copy_sampled_images(
 
 if __name__ == "__main__":
     # Run either function independently:
-    # generate_mini_json()
+    generate_mini_json()
     copy_sampled_images()

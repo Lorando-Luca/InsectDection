@@ -171,6 +171,135 @@ def prepare_binary_cls_split(
     print("Binary dataset preparation complete!\n")
     return dst_binary_root
 
+def prepare_binary_train(
+    src_dir: Path | str,
+    dst_dir: Path | str,
+    val_ratio: float = 0.2,
+    test_ratio: float = 0.0,
+    positive_keyword: str = "_Insecta_",
+    negative_keyword: str = "_Plantae_",
+    positive_label: str = "positive",
+    negative_label: str = "negative",
+    seed: int = DEFAULT_SEED,
+) -> Path:
+    """
+    Builds a 50/50 class-balanced binary classification dataset directly from a raw
+    class-subfolder dataset using percentage split ratios (e.g., 0.8 train / 0.2 val):
+      - Positive pool: all folders matching `positive_keyword` (e.g., '_Insecta_').
+      - Negative pool: all folders matching `negative_keyword` (e.g., '_Plantae_').
+      - Splits each species subfolder proportionally first so species representation stays
+        stratified, then balances each split so `negative` has the exact same image count
+        as `positive`.
+    """
+    src_root = Path(src_dir)
+    dst_binary_root = Path(dst_dir)
+
+    if not src_root.exists():
+        raise FileNotFoundError(f"Source directory not found: {src_root}")
+
+    train_ratio = 1.0 - val_ratio - test_ratio
+    if train_ratio <= 0 or val_ratio < 0 or test_ratio < 0:
+        raise ValueError(
+            "Invalid split ratios: require val_ratio >= 0, test_ratio >= 0, and val_ratio + test_ratio < 1."
+        )
+
+    required_splits = ["train"]
+    if val_ratio > 0:
+        required_splits.append("val")
+    if test_ratio > 0:
+        required_splits.append("test")
+
+    if dst_binary_root.exists() and all((dst_binary_root / s).exists() for s in required_splits):
+        print(f"Binary split already exists at {dst_binary_root}. Skipping.")
+        return dst_binary_root
+
+    if dst_binary_root.exists():
+        print(f"Found incomplete binary split at {dst_binary_root}. Rebuilding...")
+        shutil.rmtree(to_win_long_path(dst_binary_root))
+
+    rng = random.Random(seed)
+    print(
+        f"Preparing balanced binary split ({train_ratio:.0%} train / {val_ratio:.0%} val"
+        + (f" / {test_ratio:.0%} test" if test_ratio > 0 else "")
+        + f") at:\n  {dst_binary_root}"
+    )
+
+    split_pools: dict[str, dict[str, list[Path]]] = {
+        s: {positive_label: [], negative_label: []} for s in required_splits
+    }
+
+    class_folders = sorted([d for d in src_root.iterdir() if d.is_dir()])
+
+    for class_dir in tqdm(class_folders, desc="Scanning raw classes", unit="class"):
+        if positive_keyword in class_dir.name:
+            target_bucket = positive_label
+        elif negative_keyword in class_dir.name:
+            target_bucket = negative_label
+        else:
+            continue  # Skip taxa outside Insecta and Plantae
+
+        images = sorted(
+            p for p in class_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+        )
+        if not images:
+            continue
+
+        rng.shuffle(images)
+        total = len(images)
+        n_test = int(round(total * test_ratio)) if test_ratio > 0 else 0
+        n_val = int(round(total * val_ratio)) if val_ratio > 0 else 0
+        n_train = max(0, total - n_val - n_test)
+
+        val_imgs = images[:n_val]
+        test_imgs = images[n_val : n_val + n_test]
+        train_imgs = images[n_val + n_test : n_val + n_test + n_train]
+
+        if "train" in split_pools:
+            split_pools["train"][target_bucket].extend(train_imgs)
+        if "val" in split_pools:
+            split_pools["val"][target_bucket].extend(val_imgs)
+        if "test" in split_pools:
+            split_pools["test"][target_bucket].extend(test_imgs)
+
+    for split_name in required_splits:
+        pos_imgs = split_pools[split_name][positive_label]
+        neg_imgs = split_pools[split_name][negative_label]
+
+        total_pos = len(pos_imgs)
+        total_neg = len(neg_imgs)
+        target_count = min(total_pos, total_neg)
+
+        if total_neg < total_pos:
+            print(
+                f"  [WARNING] [{split_name.upper()}] {negative_keyword} ({total_neg:,}) has fewer images than "
+                f"{positive_keyword} ({total_pos:,}). Capping both at {target_count:,}."
+            )
+
+        rng.shuffle(pos_imgs)
+        rng.shuffle(neg_imgs)
+
+        balanced_classes = {
+            positive_label: pos_imgs[:target_count],
+            negative_label: neg_imgs[:target_count],
+        }
+
+        for class_name, img_list in balanced_classes.items():
+            out_dir = dst_binary_root / split_name / class_name
+            os.makedirs(to_win_long_path(out_dir), exist_ok=True)
+
+            for idx, img_path in enumerate(
+                tqdm(img_list, desc=f"Binary {split_name} ({class_name})", unit="img", leave=False)
+            ):
+                _link_or_copy(img_path, out_dir / f"{idx:06d}_{img_path.name}")
+
+        print(
+            f"  [{split_name.upper()}] Total Insecta: {total_pos:,} | Total Plantae: {total_neg:,} "
+            f"-> Saved {target_count:,} {positive_label} & {target_count:,} {negative_label}"
+        )
+
+    print("Direct binary dataset preparation complete!\n")
+    return dst_binary_root
 
 # ==========================================
 # 4. TILING & GEOMETRY HELPERS
@@ -728,6 +857,20 @@ if __name__ == "__main__":
         negative_label="negative",
     )
 
+    raw_cls_dir = Path(r"C:\Users\lucal\OneDrive\Documents\Insect Dection Thesis\DataSet\iNatmini")
+    binary_out = PROCESSED_BASE_DIR / "inat_train_cls_binary"
+
+    prepare_binary_train(
+        src_dir=raw_cls_dir,
+        dst_dir=binary_out,
+        val_ratio=0.2,
+        test_ratio=0.0,
+        positive_keyword="_Insecta_",
+        negative_keyword="_Plantae_",
+        positive_label="positive",
+        negative_label="negative",
+    )
+    
     # --- 2. Bounding Box Datasets (Optional Tiling via tile_n) ---
     bbox_datasets = [
         {
