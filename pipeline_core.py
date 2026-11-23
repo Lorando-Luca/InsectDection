@@ -13,11 +13,9 @@ HIGH_COVERAGE_PCT = 50.0
 
 DEFAULT_BLUR_SIZE = 5
 DEFAULT_DOWNSCALE_RATIO = 0.75
-DEFAULT_THRESHOLD = 40
-DEFAULT_BUFFER_SIZE = 25
+DEFAULT_THRESHOLD = 75
 MIN_CLUSTER_AREA = 1000
 MERGE_DIST = 120
-CROP_PADDING = 30
 MIN_BOX_SIZE = 100
 MAX_MASK_COVERAGE_PCT = HIGH_COVERAGE_PCT
 
@@ -49,27 +47,19 @@ def op_get_green_mask(image_bgr):
     green_mask = cv2.inRange(hsv, lower_green, upper_green)
     return green_mask
 
-def op_absolute_intensity_difference(curr_gray, prev_gray):
-    return cv2.absdiff(curr_gray, prev_gray)
-
 def op_motion_likelihood(prev_gray, curr_gray, next_gray):
     delta_B_k = cv2.absdiff(curr_gray, prev_gray)
     delta_B_k_plus_1 = cv2.absdiff(next_gray, curr_gray)
     return cv2.add(delta_B_k, delta_B_k_plus_1)
 
-def op_create_buffered_mask(feature_map, threshold, buffer_size, target_shape):
-    _, mask = cv2.threshold(feature_map, threshold, 255, cv2.THRESH_BINARY)
-    close_kernel = np.ones((5, 5), np.uint8)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
-    kernel = np.ones((buffer_size, buffer_size), np.uint8)
-    binary_mask = cv2.dilate(mask, kernel, iterations=1)
-    upscaled_mask = cv2.resize(binary_mask, (target_shape[1], target_shape[0]), interpolation=cv2.INTER_NEAREST)
-    return upscaled_mask
-
-def op_cluster_and_box_mask(binary_mask, min_area, merge_dist, padding=30, min_box_size=60, fixed_box_size=None):
+def op_cluster_and_box_mask(binary_mask, min_area, merge_dist, min_box_size=60, fixed_box_size=None):
     """
     Clusters the mask, merges nearby centroids, and draws bounding boxes.
     Uses connectivity=8 to prevent blocky/upscaled masks from splitting at diagonal corners.
+<<<<<<< Updated upstream
+=======
+    Greedy Euclidean Centroid Merging for clustering.
+>>>>>>> Stashed changes
     """
     num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(binary_mask, connectivity=8)
     valid_components = []
@@ -140,15 +130,41 @@ def op_cluster_and_box_mask(binary_mask, min_area, merge_dist, padding=30, min_b
                 by = max(0, by - diff // 2)
                 bh = min_box_size
                 
-            startX = max(0, bx - padding)
-            startY = max(0, by - padding)
-            endX = min(width, bx + bw + padding)
-            endY = min(height, by + bh + padding)
+            startX = max(0, bx)
+            startY = max(0, by)
+            endX = min(width, bx + bw)
+            endY = min(height, by + bh)
         
         cv2.rectangle(new_mask, (startX, startY), (endX, endY), 255, -1)
         bboxes.append((startX, startY, endX, endY))
         
     return new_mask, debug_mask, bboxes
+<<<<<<< Updated upstream
+=======
+
+def op_discard_big_components(
+    binary_mask,      # Input 8-bit binary mask (0 = background, 255 = foreground)
+    erode_size=10,    # Erosion (px) to wipe out small insects while keeping solidified plant leaves
+    dilate_size=70,   # Dilation (px) to restore plant shapes (keep close to erode_size so it doesn't cover the whole frame)
+    skip_erosion=False
+):
+    """
+    Discards large components (e.g., plant leaves) by isolating them via 
+    erosion + dilation.
+    """
+    # 1. Erosion: erases small insects; solidified big plant leaves survive
+    if not skip_erosion and erode_size > 0:
+        erode_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_size, erode_size))
+        working_mask = cv2.erode(binary_mask, erode_kernel, iterations=1)
+    else:
+        working_mask = binary_mask
+
+    # 2. Dilation: expands surviving cores back to (or slightly beyond) leaf size
+    dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_size, dilate_size))
+    big_plant_zone = cv2.dilate(working_mask, dilate_kernel, iterations=1)
+
+    return big_plant_zone
+>>>>>>> Stashed changes
     
 def op_apply_mask_to_frame(frame_bgr, final_mask):
     return cv2.bitwise_and(frame_bgr, frame_bgr, mask=final_mask)
@@ -162,16 +178,14 @@ def process_frame(
     blur_size=DEFAULT_BLUR_SIZE,
     downscale_ratio=DEFAULT_DOWNSCALE_RATIO,
     threshold=DEFAULT_THRESHOLD,
-    buffer_size=DEFAULT_BUFFER_SIZE,
     min_cluster_area=MIN_CLUSTER_AREA,
     merge_dist=MERGE_DIST,
-    padding=CROP_PADDING,
     min_box_size=MIN_BOX_SIZE,
     max_coverage_pct=MAX_MASK_COVERAGE_PCT
 ):
     """
     Runs the 3-mode motion detection pipeline in-memory without saving any images.
-    Returns (result_frame, crops) where crops is a list of grayscale ROI numpy arrays.
+    Returns (result_frame, crops) where crops is a list of ROI numpy arrays.
     """
     blur_prev = op_blur_and_downscale(frame_prev, blur_size, downscale_ratio)
     blur_curr = op_blur_and_downscale(frame_curr, blur_size, downscale_ratio)
@@ -208,10 +222,8 @@ def process_frame(
 
     elif coverage_pct < LOW_COVERAGE_PCT:
         fixed_box_size = 150
-        low_buffer_size = 30
-        base_mask = op_create_buffered_mask(clean_mask, 0, low_buffer_size, target_shape)
         final_mask, _, bboxes = op_cluster_and_box_mask(
-            base_mask,
+            clean_mask,
             min_area=min_cluster_area,
             merge_dist=merge_dist,
             fixed_box_size=fixed_box_size
@@ -219,17 +231,14 @@ def process_frame(
 
     else:
         normal_mode_threshold = 75
-        normal_buffer_size = 15
         _, updated_raw = cv2.threshold(likelihood, normal_mode_threshold, 255, cv2.THRESH_BINARY)
         updated_clean = updated_raw.copy()
         updated_clean[green_mask > 0] = 0
 
-        updated_base_mask = op_create_buffered_mask(updated_clean, 0, normal_buffer_size, target_shape)
         final_mask, _, bboxes = op_cluster_and_box_mask(
-            updated_base_mask,
+            updated_clean,
             min_area=min_cluster_area,
             merge_dist=merge_dist,
-            padding=padding,
             min_box_size=min_box_size,
             fixed_box_size=None
         )
@@ -244,7 +253,6 @@ def process_frame(
         base_frame = frame_curr if frame_curr.shape[:2] == (orig_h, orig_w) else cv2.resize(frame_curr, (orig_w, orig_h))
         result_frame = op_apply_mask_to_frame(base_frame, upscaled_final_mask)
 
-        #orig_gray = op_to_grayscale(base_frame)
         crops = []
         for (startX, startY, endX, endY) in bboxes:
             sx = max(0, int(startX * scale_x))
@@ -301,12 +309,16 @@ def run_pipeline_test(input_dir, output_dir, save_intermediate=True):
     # Default parameters
     blur_size = 5
     downscale_ratio = 0.75
+<<<<<<< Updated upstream
     threshold = 40
     buffer_size = 25
+=======
+    low_mode_threshold = 40
+    normal_mode_threshold = 75
+>>>>>>> Stashed changes
     min_cluster_area = 1000
     merge_dist = 120
-    padding = 30
-    min_box_size = 100
+    min_box_size = 150
 
     print("Starting pipeline test execution...")
     start_time = time.perf_counter()
@@ -314,9 +326,13 @@ def run_pipeline_test(input_dir, output_dir, save_intermediate=True):
     blur_prev = op_blur_and_downscale(frame_prev, blur_size, downscale_ratio)
     blur_curr = op_blur_and_downscale(frame_curr, blur_size, downscale_ratio)
     blur_next = op_blur_and_downscale(frame_next, blur_size, downscale_ratio)
+<<<<<<< Updated upstream
     target_shape = blur_curr.shape[:2]
     total_target_pixels = target_shape[0] * target_shape[1]
     
+=======
+
+>>>>>>> Stashed changes
     if save_intermediate:
         cv2.imwrite(os.path.join(output_dir, "01_blur_downscale_curr.png"), blur_curr)
 
@@ -332,6 +348,7 @@ def run_pipeline_test(input_dir, output_dir, save_intermediate=True):
     if save_intermediate:
         cv2.imwrite(os.path.join(output_dir, "03_motion_likelihood.png"), likelihood)
 
+<<<<<<< Updated upstream
     # Initial threshold
     _, raw_binary_mask = cv2.threshold(likelihood, threshold, 255, cv2.THRESH_BINARY)
     
@@ -343,10 +360,31 @@ def run_pipeline_test(input_dir, output_dir, save_intermediate=True):
     clean_mask = raw_binary_mask.copy()
     clean_mask[green_mask > 0] = 0
     
+=======
+    _, mask = cv2.threshold(likelihood, low_mode_threshold, 255, cv2.THRESH_BINARY)
+
+    # Check coverage; if not in low mode (>= 0.1%), re-threshold at 75
+    total_pixels = mask.shape[0] * mask.shape[1]
+    coverage_pct = (cv2.countNonZero(mask) / total_pixels) * 100.0 if total_pixels > 0 else 0.0
+    is_low_mode = coverage_pct < LOW_COVERAGE_PCT
+
+    if not is_low_mode:
+        _, mask = cv2.threshold(likelihood, normal_mode_threshold, 255, cv2.THRESH_BINARY)
+
+    if save_intermediate:
+        cv2.imwrite(os.path.join(output_dir, "04_threshold_mask.png"), mask)
+
+    # Op B: Discard big components (skip erosion if in low mode)
+    if is_low_mode:
+        print(f"Mask coverage ({coverage_pct:.4f}%) is under {LOW_COVERAGE_PCT}%. Skipping erosion in op_discard_big_components.")
+
+    mask = op_discard_big_components(mask, skip_erosion=is_low_mode)
+>>>>>>> Stashed changes
     if save_intermediate:
         cv2.imwrite(os.path.join(output_dir, "04_green_pixels_detected.png"), green_mask)
         cv2.imwrite(os.path.join(output_dir, "05_likelihood_minus_green.png"), clean_mask)
 
+<<<<<<< Updated upstream
     # --- CHECK HERE: 3-MODE COVERAGE LOGIC ---
     non_zero_count = cv2.countNonZero(clean_mask)
     coverage_pct = (non_zero_count / total_target_pixels) * 100.0 if total_target_pixels > 0 else 0.0
@@ -407,6 +445,22 @@ def run_pipeline_test(input_dir, output_dir, save_intermediate=True):
 
     # Output application
     result_frame = op_apply_mask_to_frame(blur_curr, final_mask)
+=======
+    # Op D: Cluster blobs and draw bounding boxes
+    mask, debug_mask, bboxes = op_cluster_and_box_mask(
+        mask,
+        min_area=min_cluster_area,
+        merge_dist=merge_dist,
+        min_box_size=min_box_size,
+        fixed_box_size=None
+    )
+    if save_intermediate:
+        cv2.imwrite(os.path.join(output_dir, "08_centroids_debug.png"), debug_mask)
+        cv2.imwrite(os.path.join(output_dir, "09_final_mask.png"), mask)
+
+    # 3. Apply final `mask` to frame & save crops
+    result_frame = op_apply_mask_to_frame(blur_curr, mask)
+>>>>>>> Stashed changes
 
     if save_intermediate:
         cv2.imwrite(os.path.join(output_dir, "08_final_mask.png"), final_mask)
