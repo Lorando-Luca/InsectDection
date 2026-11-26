@@ -551,6 +551,6 @@ if __name__ == "__main__":
     if os.path.exists(csv_file):
         os.remove(csv_file)
 
-    run_pipeline_test(INPUT_DIR, OUTPUT_DIR, min_cluster_area=250, dilate_size=20, save_intermediate=True, num_runs=100)
-    run_pipeline_test(INPUT_DIR, OUTPUT_DIR, min_cluster_area=500, dilate_size=45, save_intermediate=True, num_runs=100)
-    run_pipeline_test(INPUT_DIR, OUTPUT_DIR, min_cluster_area=1000, dilate_size=70, save_intermediate=True, num_runs=100)
+    run_pipeline_test(INPUT_DIR, OUTPUT_DIR, min_cluster_area=250, dilate_size=20, save_intermediate=True, num_runs=1000)
+    run_pipeline_test(INPUT_DIR, OUTPUT_DIR, min_cluster_area=500, dilate_size=45, save_intermediate=True, num_runs=1000)
+    run_pipeline_test(INPUT_DIR, OUTPUT_DIR, min_cluster_area=1000, dilate_size=70, save_intermediate=True, num_runs=1000)
