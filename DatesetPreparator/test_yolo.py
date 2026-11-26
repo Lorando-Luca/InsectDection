@@ -1,14 +1,19 @@
+import argparse
 import time
 from pathlib import Path
+
 import cv2
 import numpy as np
 import torch
+import torch.nn as nn
 import yaml
+from PIL import Image
 from sklearn.metrics import (
     accuracy_score,
     confusion_matrix,
     precision_recall_fscore_support,
 )
+from torchvision import models, transforms
 from tqdm import tqdm
 from ultralytics import YOLO
 from ultralytics.utils.torch_utils import get_flops
@@ -20,36 +25,119 @@ from dataset_preparator import PROCESSED_BASE_DIR
 # ==========================================
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_RUNS_DIR = SCRIPT_DIR / "runs"
+CLS_RUNS_DIR = PROJECT_RUNS_DIR / "classify"
 
-# --- Default Trained Weights ---
-DEFAULT_BINARY_CLS_WEIGHTS = PROJECT_RUNS_DIR / "classify" / "yolo11n_cls_binary_finetune" / "weights" / "best.pt"
+# --- Default Trained Classifier Weights ---
+CLS_WEIGHTS_MAP = {
+    "yolo11": {
+        "main": CLS_RUNS_DIR / "yolo11n_cls_main_combined" / "weights" / "best.pt",
+        "pretrain": CLS_RUNS_DIR / "yolo11n_cls_binary_pretrain" / "weights" / "best.pt",
+    },
+    "yolov8": {
+        "main": CLS_RUNS_DIR / "yolov8n_cls_main_combined" / "weights" / "best.pt",
+        "pretrain": CLS_RUNS_DIR / "yolov8n_cls_binary_pretrain" / "weights" / "best.pt",
+    },
+    "mobilenetv2": {
+        "main": CLS_RUNS_DIR / "mobilenetv2_cls_main_combined" / "weights" / "best.pt",
+        "pretrain": CLS_RUNS_DIR / "mobilenetv2_cls_binary_pretrain" / "weights" / "best.pt",
+    },
+}
+
+# --- Default Trained Detector Weights ---
 DEFAULT_DET_WEIGHTS = PROJECT_RUNS_DIR / "detect" / "yolov5nu_ecostack_ami" / "weights" / "best.pt"
 
 # --- Dataset Paths ---
-BINARY_CLS_DIR = PROCESSED_BASE_DIR / "inat_cls_binary"
+COMBINED_BINARY_DIR = PROCESSED_BASE_DIR / "combined_cls_binary"
+BINARY_PRETRAIN_DIR = PROCESSED_BASE_DIR / "inat_pretrain_cls_binary"
+INAT_BINARY_DIR = PROCESSED_BASE_DIR / "inat_cls_binary"
+AMI_BINARY_DIR = PROCESSED_BASE_DIR / "ami_trap_cls_binary"
+ECOSTACK_BINARY_DIR = PROCESSED_BASE_DIR / "ecostack_cls_binary"
+
 COMBINED_DET_YAML = PROCESSED_BASE_DIR / "combined_ecostack_ami" / "data.yaml"
 ECOSTACK_DET_YAML = PROCESSED_BASE_DIR / "ecostack" / "data.yaml"
 AMI_DET_YAML = PROCESSED_BASE_DIR / "ami_trap" / "data.yaml"
 
-# --- Evaluation Hyperparameters ---
-CLS_IMG_SIZE = 128
-CLS_BATCH_SIZE = 64
+# --- Default Evaluation Hyperparameters ---
+DEFAULT_CLS_IMG_SIZE = 96
+DEFAULT_CLS_BATCH_SIZE = 64
+DEFAULT_POSITIVE_LABEL = "positive"
 
-DET_IMG_SIZE = 160
-DET_BATCH_SIZE = 64
-DET_CONF_THRESHOLD = 0.25
+DEFAULT_DET_IMG_SIZE = 160
+DEFAULT_DET_BATCH_SIZE = 64
+DEFAULT_DET_CONF_THRESHOLD = 0.25
 
 
 # ==========================================
-# 2. HELPERS & BENCHMARKING UTILITIES
+# 2. CLI ARGUMENT PARSER
 # ==========================================
-def read_image(path: Path) -> np.ndarray:
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Evaluate YOLO11, YOLOv8, MobileNetV2 classifiers and/or YOLO object detectors."
+    )
+    parser.add_argument(
+        "--mode",
+        type=str,
+        choices=["cls", "det", "all"],
+        default="cls",
+        help="Evaluation mode: 'cls' (classifiers), 'det' (object detector), or 'all' (default: cls)",
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        choices=["yolo11", "yolov8", "mobilenetv2", "all"],
+        default="all",
+        help="Classifier architecture(s) to evaluate (default: all)",
+    )
+    parser.add_argument(
+        "--stage",
+        type=str,
+        choices=["main", "pretrain", "both"],
+        default="main",
+        help="Which trained stage checkpoint to evaluate: 'main', 'pretrain', or 'both' (default: main)",
+    )
+    parser.add_argument(
+        "--cls-dataset",
+        type=Path,
+        default=COMBINED_BINARY_DIR,
+        help=f"Path to prepared binary classification dataset (default: {COMBINED_BINARY_DIR})",
+    )
+    parser.add_argument(
+        "--positive-label",
+        type=str,
+        default=DEFAULT_POSITIVE_LABEL,
+        help=f"Name of positive class folder (default: {DEFAULT_POSITIVE_LABEL})",
+    )
+    parser.add_argument(
+        "--imgsz", "--img-size",
+        type=int,
+        default=DEFAULT_CLS_IMG_SIZE,
+        help=f"Input image size for classification evaluation (default: {DEFAULT_CLS_IMG_SIZE})",
+    )
+    parser.add_argument(
+        "--batch",
+        type=int,
+        default=DEFAULT_CLS_BATCH_SIZE,
+        help=f"Batch size for evaluation (default: {DEFAULT_CLS_BATCH_SIZE})",
+    )
+    return parser.parse_args()
+
+
+# ==========================================
+# 3. HELPERS & BENCHMARKING UTILITIES
+# ==========================================
+def read_image_bgr(path: Path) -> np.ndarray:
     """Reads an image safely from disk into a BGR NumPy array."""
     data = np.fromfile(str(path), dtype=np.uint8)
     img = cv2.imdecode(data, cv2.IMREAD_COLOR)
     if img is None:
         raise ValueError(f"Failed to decode image: {path}")
     return img
+
+
+def read_image_rgb_pil(path: Path) -> Image.Image:
+    """Reads an image safely from disk into a 3-channel RGB PIL Image."""
+    with Image.open(path) as img:
+        return img.convert("RGB")
 
 
 def resolve_weights_file(weights_path: str | Path) -> Path:
@@ -75,10 +163,9 @@ def dir_has_images(directory: Path) -> bool:
     )
 
 
-def get_model_footprint(model: YOLO, weights_path: Path, imgsz: int) -> dict:
-    """Computes model file size, layers, parameters, and GFLOPs."""
+def get_pytorch_footprint(pytorch_model: nn.Module, weights_path: Path, imgsz: int) -> dict:
+    """Computes model file size, layers, parameters, and GFLOPs for any PyTorch nn.Module."""
     disk_size_mb = weights_path.stat().st_size / (1024 ** 2)
-    pytorch_model = model.model
     layers = len(list(pytorch_model.modules()))
     params = sum(p.numel() for p in pytorch_model.parameters())
 
@@ -95,16 +182,16 @@ def get_model_footprint(model: YOLO, weights_path: Path, imgsz: int) -> dict:
     }
 
 
-def benchmark_inference_time(
+def benchmark_yolo_inference_time(
     model: YOLO,
     sample_images: list[Path],
     imgsz: int,
     warmup_runs: int = 10,
     bench_runs: int = 100,
 ) -> dict:
-    """Measures single-image inference latency (ms) and throughput (FPS)."""
+    """Measures single-image inference latency (ms) and throughput (FPS) for Ultralytics YOLO."""
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
-    loaded_samples = [read_image(p) for p in sample_images[: min(20, len(sample_images))]]
+    loaded_samples = [read_image_bgr(p) for p in sample_images[: min(20, len(sample_images))]]
 
     for i in range(warmup_runs):
         model.predict(source=loaded_samples[i % len(loaded_samples)], imgsz=imgsz, device=device, verbose=False)
@@ -133,20 +220,81 @@ def benchmark_inference_time(
     }
 
 
+def benchmark_mobilenet_inference_time(
+    model: nn.Module,
+    transform: transforms.Compose,
+    sample_images: list[Path],
+    device: torch.device,
+    warmup_runs: int = 10,
+    bench_runs: int = 100,
+) -> dict:
+    """Measures single-image inference latency (ms) and throughput (FPS) for PyTorch MobileNetV2."""
+    model.eval()
+    loaded_samples = [read_image_rgb_pil(p) for p in sample_images[: min(20, len(sample_images))]]
+
+    with torch.no_grad():
+        for i in range(warmup_runs):
+            tensor = transform(loaded_samples[i % len(loaded_samples)]).unsqueeze(0).to(device)
+            _ = model(tensor)
+
+        latencies_ms = []
+        for i in range(bench_runs):
+            pil_img = loaded_samples[i % len(loaded_samples)]
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            t0 = time.perf_counter()
+
+            tensor = transform(pil_img).unsqueeze(0).to(device)
+            _ = model(tensor)
+
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            t1 = time.perf_counter()
+            latencies_ms.append((t1 - t0) * 1000.0)
+
+    mean_ms = float(np.mean(latencies_ms))
+    std_ms = float(np.std(latencies_ms))
+    return {
+        "device": str(device),
+        "mean_latency_ms": mean_ms,
+        "std_latency_ms": std_ms,
+        "fps": 1000.0 / mean_ms if mean_ms > 0 else 0.0,
+    }
+
+
 # ==========================================
-# 3. CLASSIFICATION EVALUATION
+# 4. CLASSIFICATION EVALUATION (YOLO & MOBILENETV2)
 # ==========================================
+def _load_mobilenetv2_from_checkpoint(weights_path: Path, device: torch.device) -> tuple[nn.Module, dict[int, str], int]:
+    """Loads a saved PyTorch MobileNetV2 checkpoint created by train_classifiers.py."""
+    ckpt = torch.load(weights_path, map_location="cpu", weights_only=True)
+    classes: list[str] = ckpt["classes"]
+    saved_imgsz: int = int(ckpt.get("imgsz", DEFAULT_CLS_IMG_SIZE))
+
+    model = models.mobilenet_v2(weights=None)
+    in_features = model.classifier[1].in_features
+    model.classifier = nn.Sequential(
+        nn.Dropout(p=0.0),
+        nn.Linear(in_features, len(classes)),
+    )
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.to(device).eval()
+
+    idx_to_name = {idx: name for idx, name in enumerate(classes)}
+    return model, idx_to_name, saved_imgsz
+
+
 def test_classifier(
-    weights_path: str | Path = DEFAULT_BINARY_CLS_WEIGHTS,
-    dataset_dir: Path = BINARY_CLS_DIR,
-    imgsz: int = CLS_IMG_SIZE,
-    batch_size: int = CLS_BATCH_SIZE,
-    positive_label: str = "insect",
+    weights_path: str | Path,
+    dataset_dir: Path = COMBINED_BINARY_DIR,
+    imgsz: int | None = None,
+    batch_size: int = DEFAULT_CLS_BATCH_SIZE,
+    positive_label: str = DEFAULT_POSITIVE_LABEL,
     split: str | None = None,
-) -> None:
+) -> dict:
     """
     Evaluates binary Accuracy, Precision, Recall, F1, Confusion Matrix, Model Footprint,
-    and Inference Latency (falls back to 'val' if 'test' is empty).
+    and Inference Latency for both Ultralytics YOLO and PyTorch MobileNetV2 checkpoints.
     """
     resolved_weights = resolve_weights_file(weights_path)
 
@@ -159,14 +307,32 @@ def test_classifier(
     if not dir_has_images(eval_dir):
         raise FileNotFoundError(f"No images found for split '{eval_split}' in {dataset_dir}")
 
-    print(f"\nLoading classification model for testing: {resolved_weights}")
-    model = YOLO(str(resolved_weights))
-    print(f"Model class names: {model.names}")
+    # Detect whether checkpoint is MobileNetV2 (dict with 'model_state_dict') or Ultralytics YOLO
+    raw_ckpt = torch.load(resolved_weights, map_location="cpu", weights_only=False)
+    is_mobilenet = isinstance(raw_ckpt, dict) and "model_state_dict" in raw_ckpt
+    del raw_ckpt
 
-    insect_idx = next(idx for idx, name in model.names.items() if name == positive_label)
+    print(f"\nLoading classification model for testing: {resolved_weights}")
+
+    if is_mobilenet:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        mn_model, class_names, ckpt_imgsz = _load_mobilenetv2_from_checkpoint(resolved_weights, device)
+        eval_imgsz = imgsz if imgsz is not None else ckpt_imgsz
+        arch_label = "MobileNetV2"
+    else:
+        yolo_model = YOLO(str(resolved_weights))
+        class_names = yolo_model.names
+        eval_imgsz = imgsz if imgsz is not None else DEFAULT_CLS_IMG_SIZE
+        arch_label = "YOLO-cls"
+
+    print(f"Architecture: {arch_label} | Eval imgsz: {eval_imgsz} | Model class names: {class_names}")
+
+    if positive_label not in class_names.values():
+        raise ValueError(f"Positive label '{positive_label}' not found in model classes: {class_names}")
+    pos_idx = next(idx for idx, name in class_names.items() if name == positive_label)
 
     image_paths: list[Path] = []
-    y_true: list[int] = []  # 1 = insect, 0 = not_insect
+    y_true: list[int] = []  # 1 = positive, 0 = negative
 
     for class_dir in sorted(eval_dir.iterdir()):
         if not class_dir.is_dir():
@@ -180,21 +346,41 @@ def test_classifier(
     print(f"Running evaluation on {len(image_paths):,} '{eval_split}' images...")
     y_pred: list[int] = []
 
-    for start in tqdm(range(0, len(image_paths), batch_size), desc=f"Testing CLS [{eval_split}]", unit="batch"):
-        batch_paths = image_paths[start : start + batch_size]
-        batch_imgs = [read_image(p) for p in batch_paths]
+    if is_mobilenet:
+        val_transform = transforms.Compose([
+            transforms.Resize((eval_imgsz, eval_imgsz)),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+        ])
+        with torch.no_grad():
+            for start in tqdm(range(0, len(image_paths), batch_size), desc=f"Testing MobileNetV2 [{eval_split}]", unit="batch"):
+                batch_paths = image_paths[start : start + batch_size]
+                batch_tensors = torch.stack([val_transform(read_image_rgb_pil(p)) for p in batch_paths]).to(device)
+                outputs = mn_model(batch_tensors)
+                preds = outputs.argmax(dim=1).cpu().tolist()
+                y_pred.extend(1 if p == pos_idx else 0 for p in preds)
 
-        results = model.predict(
-            source=batch_imgs,
-            imgsz=imgsz,
-            batch=batch_size,
-            stream=True,
-            verbose=False,
-        )
+        footprint = get_pytorch_footprint(mn_model, resolved_weights, imgsz=eval_imgsz)
+        perf = benchmark_mobilenet_inference_time(mn_model, val_transform, image_paths[:20], device=device)
+    else:
+        for start in tqdm(range(0, len(image_paths), batch_size), desc=f"Testing YOLO-cls [{eval_split}]", unit="batch"):
+            batch_paths = image_paths[start : start + batch_size]
+            batch_imgs = [read_image_bgr(p) for p in batch_paths]
 
-        for res in results:
-            pred_idx = int(res.probs.top1)
-            y_pred.append(1 if pred_idx == insect_idx else 0)
+            results = yolo_model.predict(
+                source=batch_imgs,
+                imgsz=eval_imgsz,
+                batch=batch_size,
+                stream=True,
+                verbose=False,
+            )
+
+            for res in results:
+                pred_idx = int(res.probs.top1)
+                y_pred.append(1 if pred_idx == pos_idx else 0)
+
+        footprint = get_pytorch_footprint(yolo_model.model, resolved_weights, imgsz=eval_imgsz)
+        perf = benchmark_yolo_inference_time(yolo_model, image_paths[:20], imgsz=eval_imgsz)
 
     y_true_arr = np.array(y_true)
     y_pred_arr = np.array(y_pred)
@@ -205,44 +391,54 @@ def test_classifier(
     )
     tn, fp, fn, tp = confusion_matrix(y_true_arr, y_pred_arr, labels=[0, 1]).ravel()
 
-    footprint = get_model_footprint(model, resolved_weights, imgsz=imgsz)
-    perf = benchmark_inference_time(model, image_paths[:20], imgsz=imgsz)
-
-    print("\n" + "=" * 55)
-    print(f"CLASSIFICATION MODEL FOOTPRINT ({len(model.names)} CLASSES)")
-    print("=" * 55)
+    print("\n" + "=" * 60)
+    print(f"{arch_label.upper()} FOOTPRINT ({len(class_names)} CLASSES)")
+    print("=" * 60)
     print(f"Weights File Size:      {footprint['weights_mb']:.2f} MB")
     print(f"Total Layers:           {footprint['layers']}")
     print(f"Total Parameters:       {footprint['parameters']:,}")
-    print(f"FLOPs (@ {imgsz}x{imgsz}):     {footprint['gflops']:.3f} GFLOPs")
+    print(f"FLOPs (@ {eval_imgsz}x{eval_imgsz}):       {footprint['gflops']:.3f} GFLOPs")
 
-    print("\n" + "=" * 55)
+    print("\n" + "=" * 60)
     print(f"INFERENCE TIME (Device: {perf['device']})")
-    print("=" * 55)
-    print(f"Single-Image Latency:   {perf['mean_latency_ms']:.2f} ± {perf['std_latency_ms']:.2f} ms")
+    print("=" * 60)
+    print(f"Single-Image Latency:   {perf['mean_latency_ms']:.2f} +/- {perf['std_latency_ms']:.2f} ms")
     print(f"Throughput:             {perf['fps']:.1f} FPS")
 
-    print("\n" + "=" * 55)
-    print(f"CLASSIFICATION [{eval_split.upper()}] METRICS ({len(y_true_arr):,} images | 1=Insect, 0=Not Insect)")
-    print("=" * 55)
+    print("\n" + "=" * 60)
+    print(f"CLASSIFICATION [{eval_split.upper()}] METRICS ({len(y_true_arr):,} images | 1={positive_label})")
+    print("=" * 60)
     print(f"Accuracy:               {acc * 100:.2f}%")
-    print(f"Precision (Insect):     {precision * 100:.2f}%")
-    print(f"Recall (Insect):        {recall * 100:.2f}%")
-    print(f"F1 Score (Insect):      {f1 * 100:.2f}%")
-    print("-" * 55)
+    print(f"Precision ({positive_label}):   {precision * 100:.2f}%")
+    print(f"Recall ({positive_label}):      {recall * 100:.2f}%")
+    print(f"F1 Score ({positive_label}):    {f1 * 100:.2f}%")
+    print("-" * 60)
     print(f"Confusion Matrix -> TP: {tp:,} | FP: {fp:,} | TN: {tn:,} | FN: {fn:,}")
-    print("=" * 55)
+    print("=" * 60)
+
+    return {
+        "weights": str(resolved_weights),
+        "arch": arch_label,
+        "acc": acc,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "fps": perf["fps"],
+        "latency_ms": perf["mean_latency_ms"],
+        "params": footprint["parameters"],
+        "gflops": footprint["gflops"],
+    }
 
 
 # ==========================================
-# 4. OBJECT DETECTION (BOX) EVALUATION
+# 5. OBJECT DETECTION (BOX) EVALUATION
 # ==========================================
 def test_detector(
     weights_path: str | Path = DEFAULT_DET_WEIGHTS,
     data_yaml: str | Path = COMBINED_DET_YAML,
-    imgsz: int = DET_IMG_SIZE,
-    batch_size: int = DET_BATCH_SIZE,
-    conf_threshold: float = DET_CONF_THRESHOLD,
+    imgsz: int = DEFAULT_DET_IMG_SIZE,
+    batch_size: int = DEFAULT_DET_BATCH_SIZE,
+    conf_threshold: float = DEFAULT_DET_CONF_THRESHOLD,
     split: str | None = None,
 ) -> None:
     """
@@ -323,7 +519,7 @@ def test_detector(
 
     for start in tqdm(range(0, len(all_eval_images), batch_size), desc=f"Testing DET [{eval_split}]", unit="batch"):
         batch_paths = all_eval_images[start : start + batch_size]
-        batch_imgs = [read_image(p) for p in batch_paths]
+        batch_imgs = [read_image_bgr(p) for p in batch_paths]
 
         results = model.predict(
             source=batch_imgs,
@@ -347,57 +543,97 @@ def test_detector(
     )
     tn, fp, fn, tp = confusion_matrix(y_true_arr, y_pred_arr, labels=[0, 1]).ravel()
 
-    footprint = get_model_footprint(model, resolved_weights, imgsz=imgsz)
-    perf = benchmark_inference_time(model, all_eval_images[:20], imgsz=imgsz)
+    footprint = get_pytorch_footprint(model.model, resolved_weights, imgsz=imgsz)
+    perf = benchmark_yolo_inference_time(model, all_eval_images[:20], imgsz=imgsz)
 
-    print("\n" + "=" * 55)
+    print("\n" + "=" * 60)
     print("DETECTION MODEL FOOTPRINT")
-    print("=" * 55)
+    print("=" * 60)
     print(f"Weights File Size:      {footprint['weights_mb']:.2f} MB")
     print(f"Total Layers:           {footprint['layers']}")
     print(f"Total Parameters:       {footprint['parameters']:,}")
-    print(f"FLOPs (@ {imgsz}x{imgsz}):     {footprint['gflops']:.3f} GFLOPs")
+    print(f"FLOPs (@ {imgsz}x{imgsz}):       {footprint['gflops']:.3f} GFLOPs")
 
-    print("\n" + "=" * 55)
+    print("\n" + "=" * 60)
     print(f"INFERENCE TIME (Device: {perf['device']})")
-    print("=" * 55)
-    print(f"Single-Image Latency:   {perf['mean_latency_ms']:.2f} ± {perf['std_latency_ms']:.2f} ms")
+    print("=" * 60)
+    print(f"Single-Image Latency:   {perf['mean_latency_ms']:.2f} +/- {perf['std_latency_ms']:.2f} ms")
     print(f"Throughput:             {perf['fps']:.1f} FPS")
 
-    print("\n" + "=" * 55)
+    print("\n" + "=" * 60)
     print(f"DETECTION [{eval_split.upper()}] BOX-LEVEL METRICS")
-    print("=" * 55)
+    print("=" * 60)
     print(f"Box Precision:          {box_precision * 100:.2f}%")
     print(f"Box Recall:             {box_recall * 100:.2f}%")
     print(f"Box F1 Score:           {box_f1 * 100:.2f}%")
     print(f"Box mAP@50:             {box_map50 * 100:.2f}%")
 
-    print("\n" + "=" * 55)
+    print("\n" + "=" * 60)
     print(f"DETECTION [{eval_split.upper()}] IMAGE-LEVEL BINARY METRICS ({len(y_true_arr):,} tiles)")
-    print("=" * 55)
+    print("=" * 60)
     print(f"Image Accuracy:         {img_acc * 100:.2f}%")
     print(f"Image Precision:        {img_prec * 100:.2f}%")
     print(f"Image Recall:           {img_rec * 100:.2f}%")
     print(f"Image F1 Score:         {img_f1 * 100:.2f}%")
-    print("-" * 55)
+    print("-" * 60)
     print(f"Confusion Matrix -> TP: {tp:,} | FP: {fp:,} | TN: {tn:,} | FN: {fn:,}")
-    print("=" * 55)
+    print("=" * 60)
 
 
 # ==========================================
-# 5. MAIN EVALUATION RUNNER
+# 6. MAIN EVALUATION RUNNER
+# Usage:
+#   python test_models.py --mode cls --model all --stage main --imgsz 96
+#   python test_models.py --mode cls --model mobilenetv2 --stage both --imgsz 96
+#   python test_models.py --mode det
 # ==========================================
 if __name__ == "__main__":
-    # 1. Test Binary Classifier (uses 'test' if available, else 'val')
-    test_classifier(
-        weights_path=DEFAULT_BINARY_CLS_WEIGHTS,
-        dataset_dir=BINARY_CLS_DIR,
-        imgsz=CLS_IMG_SIZE,
-    )
+    args = parse_args()
 
-    # 2. Test Object Detector (uses 'test' if available, else 'val')
-    test_detector(
-        weights_path=DEFAULT_DET_WEIGHTS,
-        data_yaml=COMBINED_DET_YAML,
-        imgsz=DET_IMG_SIZE,
-    )
+    if args.mode in ("cls", "all"):
+        models_to_eval = ["yolo11", "yolov8", "mobilenetv2"] if args.model == "all" else [args.model]
+        stages_to_eval = ["main", "pretrain"] if args.stage == "both" else [args.stage]
+
+        summary_rows: list[tuple[str, dict]] = []
+
+        for m_name in models_to_eval:
+            for stg in stages_to_eval:
+                w_path = CLS_WEIGHTS_MAP[m_name][stg]
+                if not w_path.exists():
+                    print(f"\n[SKIP] Weights not found for {m_name} ({stg}): {w_path}")
+                    continue
+
+                ds_dir = (
+                    BINARY_PRETRAIN_DIR
+                    if (stg == "pretrain" and args.cls_dataset == COMBINED_BINARY_DIR)
+                    else args.cls_dataset
+                )
+                res = test_classifier(
+                    weights_path=w_path,
+                    dataset_dir=ds_dir,
+                    imgsz=args.imgsz,
+                    batch_size=args.batch,
+                    positive_label=args.positive_label,
+                )
+                summary_rows.append((f"{m_name} ({stg})", res))
+
+        if len(summary_rows) > 1:
+            print("\n" + "=" * 78)
+            print("CLASSIFICATION COMPARISON SUMMARY")
+            print("=" * 78)
+            print(f"{'Model':<24} | {'Acc':>7} | {'Prec':>7} | {'Rec':>7} | {'F1':>7} | {'FPS':>7}")
+            print("-" * 78)
+            for label, r in summary_rows:
+                print(
+                    f"{label:<24} | {r['acc']*100:>6.2f}% | {r['precision']*100:>6.2f}% | "
+                    f"{r['recall']*100:>6.2f}% | {r['f1']*100:>6.2f}% | {r['fps']:>7.1f}"
+                )
+            print("=" * 78)
+
+    if args.mode in ("det", "all"):
+        test_detector(
+            weights_path=DEFAULT_DET_WEIGHTS,
+            data_yaml=COMBINED_DET_YAML,
+            imgsz=DEFAULT_DET_IMG_SIZE,
+            batch_size=args.batch,
+        )
