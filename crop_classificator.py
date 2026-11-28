@@ -1,8 +1,13 @@
+import argparse
 import csv
 import time
 from pathlib import Path
+
 import cv2
 import numpy as np
+import torch
+import torch.nn as nn
+from torchvision import models, transforms
 from tqdm import tqdm
 from ultralytics import YOLO
 
@@ -10,40 +15,59 @@ from ultralytics import YOLO
 # 1. CONFIGURATION & PATHS
 # ==========================================
 SCRIPT_DIR = Path(__file__).resolve().parent
+CLS_RUNS_DIR = SCRIPT_DIR / "DatesetPreparator" / "runs" / "classify"
 
-# --- Trained Model Weights ---
-CLS_WEIGHTS = (
-    SCRIPT_DIR / "DatesetPreparator" / "runs" / "classify" / "yolo11n_cls_binary_finetune" / "weights" / "best.pt"
-)
-DET_WEIGHTS = (
-    SCRIPT_DIR / "DatesetPreparator" / "runs" / "detect" / "yolov5nu_ecostack_ami" / "weights" / "best.pt"
-)
+# --- Default Trained Model Weights ---
+WEIGHTS_MAP = {
+    "yolo11": CLS_RUNS_DIR / "yolo11n_cls_main_combined" / "weights" / "best.pt",
+    "yolov8": CLS_RUNS_DIR / "yolov8n_cls_main_combined" / "weights" / "best.pt",
+    "mobilenetv2": CLS_RUNS_DIR / "mobilenetv2_cls_main_combined" / "weights" / "best.pt",
+}
 
 # --- Input & Output Directories ---
 CROPS_DIR = SCRIPT_DIR / "ProcessedFrames" / "YOLO_Crops_Output"
 OUTPUT_DIR = SCRIPT_DIR / "ProcessedFrames" / "Classified_Crops_Output"
 
 # --- Inference Hyperparameters ---
-CLS_IMGSZ = 128
-DET_IMGSZ = 160
+CLS_IMGSZ = 96
 BATCH_SIZE = 64
 CONF_THRESHOLD = 0.50
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 
 
 # ==========================================
-# 2. IMAGE I/O & PREPROCESSING HELPERS
+# 2. CLI ARGUMENT PARSER
 # ==========================================
-def resolve_weights_file(weights_path: str | Path) -> Path:
-    """Accepts either a direct .pt file path or a weights/ directory containing best.pt / last.pt."""
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run batch binary classification inference with YOLO11, YOLOv8, and/or MobileNetV2."
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        choices=["yolo11", "yolov8", "mobilenetv2", "all"],
+        default="all",
+        help="Model architecture(s) to run: 'yolo11', 'yolov8', 'mobilenetv2', or 'all' (default: all)",
+    )
+    return parser.parse_args()
+
+
+# ==========================================
+# 3. IMAGE I/O & PREPROCESSING HELPERS
+# ==========================================
+def resolve_weights_file(weights_path: str | Path) -> Path | None:
+    """
+    Accepts either a direct .pt file path or a weights/ directory containing best.pt / last.pt.
+    Returns None if the weights file cannot be found.
+    """
     path = Path(weights_path)
     if path.is_dir():
         for candidate in ("best.pt", "last.pt"):
             if (path / candidate).exists():
                 return path / candidate
-        raise FileNotFoundError(f"No best.pt or last.pt found inside directory: {path}")
+        return None
     if not path.exists():
-        raise FileNotFoundError(f"Model weights not found at: {path}")
+        return None
     return path
 
 
@@ -69,7 +93,7 @@ def save_image(path: Path, img: np.ndarray) -> None:
 def preprocess_downscale_grayscale(img: np.ndarray, target_size: int) -> np.ndarray:
     """
     1. Downscales image to (target_size x target_size) using INTER_AREA.
-    2. Converts to grayscale and duplicates across 3 channels for YOLO inference.
+    2. Converts to grayscale and duplicates across 3 channels for inference.
     """
     resized = cv2.resize(img, (target_size, target_size), interpolation=cv2.INTER_AREA)
     gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
@@ -80,43 +104,24 @@ def annotate_image(
     rgb_img: np.ndarray,
     pred_label: str,
     confidence: float,
-    boxes_xyxy: list[tuple[float, float, float, float, float]] | None = None,
-    input_size: int | None = None,
 ) -> np.ndarray:
-    """
-    Draws bounding boxes (when detection boxes are provided) and a readable
-    label + confidence badge on the top-left of the original RGB image.
-    """
+    """Draws a readable label + confidence badge on the top-left of the original RGB image."""
     annotated = rgb_img.copy()
     h, w = annotated.shape[:2]
-
-    # Draw scaled bounding boxes if running a detection model (yolov5nu)
-    if boxes_xyxy and input_size:
-        scale_x = w / float(input_size)
-        scale_y = h / float(input_size)
-        box_thickness = max(1, int(round(min(w, h) / 150.0)))
-        for x1, y1, x2, y2, box_conf in boxes_xyxy:
-            pt1 = (int(round(x1 * scale_x)), int(round(y1 * scale_y)))
-            pt2 = (int(round(x2 * scale_x)), int(round(y2 * scale_y)))
-            cv2.rectangle(annotated, pt1, pt2, (34, 139, 34), thickness=box_thickness)
 
     font = cv2.FONT_HERSHEY_SIMPLEX
     font_scale = max(0.4, min(w, h) / 300.0)
     thickness = max(1, int(round(font_scale * 2)))
 
-    if boxes_xyxy:
-        text = f"INSECT ({len(boxes_xyxy)}): {confidence * 100:.1f}%"
-    else:
-        text = f"{pred_label.upper()}: {confidence * 100:.1f}%"
-
+    text = f"{pred_label.upper()}: {confidence * 100:.1f}%"
     (text_w, text_h), baseline = cv2.getTextSize(text, font, font_scale, thickness)
 
     pad = max(4, int(round(font_scale * 8)))
     box_w = min(w, text_w + pad * 2)
     box_h = min(h, text_h + baseline + pad * 2)
 
-    # Green background for insect, red for not_insect (BGR format)
-    bg_color = (34, 139, 34) if pred_label == "insect" else (0, 0, 200)
+    # Green background for positive, red for negative (BGR format)
+    bg_color = (34, 139, 34) if pred_label == "positive" else (0, 0, 200)
     text_color = (255, 255, 255)
 
     cv2.rectangle(annotated, (0, 0), (box_w, box_h), bg_color, thickness=-1)
@@ -133,24 +138,46 @@ def annotate_image(
     return annotated
 
 
+def _load_mobilenetv2(weights_path: Path, device: torch.device) -> tuple[nn.Module, dict[int, str]]:
+    """Loads a PyTorch MobileNetV2 checkpoint saved by train_classifiers.py."""
+    ckpt = torch.load(weights_path, map_location="cpu", weights_only=True)
+    classes: list[str] = ckpt["classes"]
+
+    model = models.mobilenet_v2(weights=None)
+    in_features = model.classifier[1].in_features
+    model.classifier = nn.Sequential(
+        nn.Dropout(p=0.0),
+        nn.Linear(in_features, len(classes)),
+    )
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.to(device).eval()
+
+    idx_to_name = {idx: name for idx, name in enumerate(classes)}
+    return model, idx_to_name
+
+
 # ==========================================
-# 3. UNIFIED BATCH INFERENCE & EXPORT (CLS + DETECT)
+# 4. BATCH CLASSIFICATION INFERENCE & EXPORT
 # ==========================================
 def run_inference_and_export(
     weights_path: str | Path,
     input_dir: str | Path = CROPS_DIR,
     output_dir: str | Path = OUTPUT_DIR,
-    imgsz: int = 160,
+    imgsz: int = CLS_IMGSZ,
     batch_size: int = BATCH_SIZE,
     conf_threshold: float = CONF_THRESHOLD,
     save_annotated: bool = True,
 ) -> None:
     """
-    Runs batch inference on a folder of images using either a YOLO classification model
-    (e.g. yolo11n-cls) or a YOLO object detection model (e.g. yolov5nu), exports sorted
-    annotated RGB images into insect/ and not_insect/ folders, and writes predictions.csv.
+    Runs batch inference on a folder of images using either a YOLO or MobileNetV2
+    binary classification model, exports sorted annotated RGB images into positive/ and negative/
+    folders, and writes predictions.csv. Skips if weights are not found.
     """
     resolved_weights = resolve_weights_file(weights_path)
+    if resolved_weights is None:
+        print(f"\n[SKIP] Model weights not found at: {weights_path}")
+        return
+
     in_root = Path(input_dir)
     out_root = Path(output_dir)
 
@@ -165,15 +192,34 @@ def run_inference_and_export(
         print(f"No images found in {in_root}")
         return
 
-    print(f"\nLoading model: {resolved_weights}")
-    model = YOLO(str(resolved_weights))
-    task = model.task  # "classify" or "detect"
-    print(f"Detected task: {task.upper()} | Classes: {model.names}")
+    # Auto-detect MobileNetV2 vs Ultralytics YOLO checkpoint
+    raw_ckpt = torch.load(resolved_weights, map_location="cpu", weights_only=False)
+    is_mobilenet = isinstance(raw_ckpt, dict) and "model_state_dict" in raw_ckpt
+    del raw_ckpt
 
-    insect_idx = next((idx for idx, name in model.names.items() if name == "insect"), None)
-    if insect_idx is None:
-        raise ValueError(f"Class 'insect' not found in model.names: {model.names}")
-    not_insect_idx = next((idx for idx, name in model.names.items() if name == "not_insect"), None)
+    print(f"\nLoading model: {resolved_weights}")
+
+    if is_mobilenet:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        mn_model, class_names = _load_mobilenetv2(resolved_weights, device)
+        arch_name = f"MobileNetV2 ({device})"
+        mn_normalize = transforms.Normalize(
+            mean=[0.485, 0.456, 0.406],
+            std=[0.229, 0.224, 0.225],
+        )
+    else:
+        yolo_model = YOLO(str(resolved_weights))
+        if yolo_model.task != "classify":
+            raise ValueError(f"Expected a 'classify' model, got '{yolo_model.task}'.")
+        class_names = yolo_model.names
+        arch_name = "YOLO-cls"
+
+    print(f"Architecture: {arch_name} | Classes: {class_names}")
+
+    positive_idx = next((idx for idx, name in class_names.items() if name == "positive"), None)
+    if positive_idx is None:
+        raise ValueError(f"Class 'positive' not found in model classes: {class_names}")
+    negative_idx = next((idx for idx, name in class_names.items() if name == "negative"), None)
 
     out_root.mkdir(parents=True, exist_ok=True)
     csv_path = out_root / "predictions.csv"
@@ -183,7 +229,7 @@ def run_inference_and_export(
         f"(inference on {imgsz}x{imgsz} grayscale, saving annotated RGB)...\n"
     )
 
-    counts = {"insect": 0, "not_insect": 0, "total_boxes": 0, "skipped": 0}
+    counts = {"positive": 0, "negative": 0, "skipped": 0}
     t_start = time.perf_counter()
 
     with open(csv_path, mode="w", newline="", encoding="utf-8") as f:
@@ -191,15 +237,13 @@ def run_inference_and_export(
         writer.writerow([
             "original_filename",
             "saved_filename",
-            "model_task",
             "predicted_class",
             "confidence",
-            "insect_prob",
-            "not_insect_prob",
-            "num_boxes",
+            "positive_prob",
+            "negative_prob",
         ])
 
-        with tqdm(total=len(crop_files), desc=f"Inference [{task}]", unit="img") as pbar:
+        with tqdm(total=len(crop_files), desc=f"Inference [{arch_name}]", unit="img") as pbar:
             for start in range(0, len(crop_files), batch_size):
                 batch_paths = crop_files[start : start + batch_size]
 
@@ -222,101 +266,74 @@ def run_inference_and_export(
                 if not model_input_batch:
                     continue
 
-                predict_kwargs: dict = {
-                    "source": model_input_batch,
-                    "imgsz": imgsz,
-                    "batch": len(model_input_batch),
-                    "stream": True,
-                    "verbose": False,
-                }
-                if task == "detect":
-                    predict_kwargs["conf"] = conf_threshold
+                batch_probs: list[np.ndarray] = []
 
-                results = model.predict(**predict_kwargs)
+                if is_mobilenet:
+                    tensors = []
+                    for bgr_img in model_input_batch:
+                        rgb_img = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
+                        t = torch.from_numpy(rgb_img).permute(2, 0, 1).float().div_(255.0)
+                        tensors.append(mn_normalize(t))
+                    batch_tensor = torch.stack(tensors).to(device)
 
-                for crop_path, raw_rgb_img, result in zip(valid_paths, raw_rgb_batch, results):
-                    boxes_xyxy: list[tuple[float, float, float, float, float]] = []
+                    with torch.no_grad():
+                        logits = mn_model(batch_tensor)
+                        probs_tensor = torch.softmax(logits, dim=1)
+                        batch_probs = list(probs_tensor.cpu().numpy())
+                else:
+                    results = yolo_model.predict(
+                        source=model_input_batch,
+                        imgsz=imgsz,
+                        batch=len(model_input_batch),
+                        stream=True,
+                        verbose=False,
+                    )
+                    batch_probs = [res.probs.data.cpu().numpy() for res in results]
 
-                    if task == "classify":
-                        probs = result.probs.data.cpu().numpy()
-                        insect_prob = float(probs[insect_idx])
-                        not_insect_prob = (
-                            float(probs[not_insect_idx])
-                            if not_insect_idx is not None
-                            else (1.0 - insect_prob)
-                        )
+                for crop_path, raw_rgb_img, probs in zip(valid_paths, raw_rgb_batch, batch_probs):
+                    positive_prob = float(probs[positive_idx])
+                    negative_prob = (
+                        float(probs[negative_idx])
+                        if negative_idx is not None
+                        else (1.0 - positive_prob)
+                    )
 
-                        if insect_prob >= conf_threshold:
-                            pred_label = "insect"
-                            pred_conf = insect_prob
-                        else:
-                            pred_label = "not_insect"
-                            pred_conf = not_insect_prob
-
-                    elif task == "detect":
-                        if result.boxes is not None and len(result.boxes) > 0:
-                            xyxy_arr = result.boxes.xyxy.cpu().numpy()
-                            conf_arr = result.boxes.conf.cpu().numpy()
-                            cls_arr = result.boxes.cls.cpu().numpy().astype(int)
-
-                            for (x1, y1, x2, y2), c, cls_id in zip(xyxy_arr, conf_arr, cls_arr):
-                                if cls_id == insect_idx and float(c) >= conf_threshold:
-                                    boxes_xyxy.append((float(x1), float(y1), float(x2), float(y2), float(c)))
-
-                        if boxes_xyxy:
-                            pred_label = "insect"
-                            insect_prob = max(b[4] for b in boxes_xyxy)
-                            not_insect_prob = 1.0 - insect_prob
-                            pred_conf = insect_prob
-                            counts["total_boxes"] += len(boxes_xyxy)
-                        else:
-                            pred_label = "not_insect"
-                            insect_prob = 0.0
-                            not_insect_prob = 1.0
-                            pred_conf = 1.0
-
+                    if positive_prob >= conf_threshold:
+                        pred_label = "positive"
+                        pred_conf = positive_prob
                     else:
-                        raise ValueError(f"Unsupported YOLO task: {task}")
+                        pred_label = "negative"
+                        pred_conf = negative_prob
 
                     counts[pred_label] += 1
 
                     saved_name = f"{pred_label}_{pred_conf:.2f}_{crop_path.name}"
                     if save_annotated:
-                        annotated_rgb = annotate_image(
-                            raw_rgb_img,
-                            pred_label,
-                            pred_conf,
-                            boxes_xyxy=boxes_xyxy if task == "detect" else None,
-                            input_size=imgsz if task == "detect" else None,
-                        )
+                        annotated_rgb = annotate_image(raw_rgb_img, pred_label, pred_conf)
                         out_img_path = out_root / pred_label / saved_name
                         save_image(out_img_path, annotated_rgb)
 
                     writer.writerow([
                         crop_path.name,
                         saved_name,
-                        task,
                         pred_label,
                         f"{pred_conf:.4f}",
-                        f"{insect_prob:.4f}",
-                        f"{not_insect_prob:.4f}",
-                        len(boxes_xyxy),
+                        f"{positive_prob:.4f}",
+                        f"{negative_prob:.4f}",
                     ])
 
                     pbar.update(1)
 
     elapsed = time.perf_counter() - t_start
-    total_valid = counts["insect"] + counts["not_insect"]
+    total_valid = counts["positive"] + counts["negative"]
     fps = total_valid / elapsed if elapsed > 0 else 0.0
 
     print("\n" + "=" * 55)
-    print(f"BATCH INFERENCE COMPLETE ({task.upper()})")
+    print(f"BATCH CLASSIFICATION COMPLETE ({arch_name})")
     print("=" * 55)
     print(f"Total Processed:  {total_valid:,} (Skipped: {counts['skipped']})")
-    print(f"Insect:           {counts['insect']:,}")
-    print(f"Not Insect:       {counts['not_insect']:,}")
-    if task == "detect":
-        print(f"Total Boxes:      {counts['total_boxes']:,}")
+    print(f"Positive:         {counts['positive']:,}")
+    print(f"Negative:         {counts['negative']:,}")
     print(f"Elapsed Time:     {elapsed:.2f} s ({fps:.1f} img/s)")
     print(f"Output Folder:    {out_root}")
     print(f"CSV Report:       {csv_path}")
@@ -324,23 +341,20 @@ def run_inference_and_export(
 
 
 # ==========================================
-# 4. MAIN RUNNER (BOTH CLS AND YOLOV5NU)
+# 5. MAIN RUNNER
+# Usage: python infer_classifier.py [--model <yolo11|yolov8|mobilenetv2|all>]
 # ==========================================
 if __name__ == "__main__":
-    # 1. Run YOLO11n-cls Binary Classifier
-    run_inference_and_export(
-        weights_path=CLS_WEIGHTS,
-        input_dir=CROPS_DIR,
-        output_dir=OUTPUT_DIR / "yolo11n_cls",
-        imgsz=CLS_IMGSZ,
-        conf_threshold=CONF_THRESHOLD,
-    )
+    args = parse_args()
 
-    # 2. Run YOLOv5nu Object Detector
-    run_inference_and_export(
-        weights_path=DET_WEIGHTS,
-        input_dir=CROPS_DIR,
-        output_dir=OUTPUT_DIR / "yolov5nu_det",
-        imgsz=DET_IMGSZ,
-        conf_threshold=CONF_THRESHOLD,
-    )
+    models_to_run = list(WEIGHTS_MAP.keys()) if args.model == "all" else [args.model]
+
+    for model_name in models_to_run:
+        run_inference_and_export(
+            weights_path=WEIGHTS_MAP[model_name],
+            input_dir=CROPS_DIR,
+            output_dir=OUTPUT_DIR / f"{model_name}_cls",
+            imgsz=CLS_IMGSZ,
+            batch_size=BATCH_SIZE,
+            conf_threshold=CONF_THRESHOLD,
+        )

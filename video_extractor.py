@@ -12,8 +12,8 @@ RAW_FRAMES_DIR = "RawExtractedFrames"
 
 # --- PARAMETERS ---
 START_TIME_SEC = 120        # Where to start extracting (in seconds)
-DURATION_SEC = 10          # Set to 0 to extract all remaining frames until end of video
-TARGET_FPS = 20.0             # Desired frames per second for extraction
+DURATION_SEC = 120          # Set to 0 to extract all remaining frames until end of video
+TARGET_FPS = 15.0             # Desired frames per second for extraction
 # ==========================================
 
 def setup_folder(folder_path):
@@ -85,7 +85,7 @@ def extract_raw_frames(video_path, output_dir, target_fps, start_time, duration_
 
         if frame_index % interval == 0:
             # Name sequentially starting from 1
-            curr_frame_id = extracted_count + 1
+            curr_frame_id = extracted_count 
             filename = os.path.join(output_dir, f"frame_{curr_frame_id:06d}.png")
             cv2.imwrite(filename, frame)
             extracted_count += 1

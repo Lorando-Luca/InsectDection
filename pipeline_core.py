@@ -1,3 +1,4 @@
+import csv
 import cv2
 import numpy as np
 import math
@@ -9,16 +10,24 @@ import time
 # GLOBAL PARAMETERS
 # ==========================================
 LOW_COVERAGE_PCT = 0.1
-HIGH_COVERAGE_PCT = 50.0
+HIGH_COVERAGE_PCT = 20.0
 
 DEFAULT_BLUR_SIZE = 5
 DEFAULT_DOWNSCALE_RATIO = 0.75
-DEFAULT_THRESHOLD = 40
-DEFAULT_BUFFER_SIZE = 25
-MIN_CLUSTER_AREA = 1000
-MERGE_DIST = 120
-CROP_PADDING = 30
-MIN_BOX_SIZE = 100
+LOW_MODE_THRESHOLD = 40
+NORMAL_MODE_THRESHOLD = 75
+HIGH_MODE_THRESHOLD = 75
+DEFAULT_THRESHOLD = LOW_MODE_THRESHOLD
+
+LOW_ERODE_SIZE = 0
+NORMAL_ERODE_SIZE = 5
+HIGH_ERODE_SIZE = 10
+DEFAULT_DILATE_SIZE = 20
+
+MIN_CLUSTER_AREA = 250
+MERGE_DIST = 150
+MIN_BOX_SIZE = 128
+CROP_SIZE = 128
 MAX_MASK_COVERAGE_PCT = HIGH_COVERAGE_PCT
 
 # ==========================================
@@ -26,6 +35,7 @@ MAX_MASK_COVERAGE_PCT = HIGH_COVERAGE_PCT
 # ==========================================
 
 def op_blur_and_downscale(image_bgr, blur_size, downscale_ratio):
+    """Applies Gaussian blur to suppress sensor noise and downscales the frame for faster processing."""
     h, w = image_bgr.shape[:2]
     new_w = int(w * downscale_ratio)
     new_h = int(h * downscale_ratio)
@@ -40,41 +50,64 @@ def op_blur_and_downscale(image_bgr, blur_size, downscale_ratio):
     return resized
 
 def op_to_grayscale(image_bgr):
+    """Converts a BGR image to single-channel grayscale."""
     return cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
 
 def op_get_green_mask(image_bgr):
+    """Segments foliage/green regions in HSV space so background leaf sway can be suppressed."""
     hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
     lower_green = np.array([40, 140, 45])
     upper_green = np.array([85, 255, 255])
     green_mask = cv2.inRange(hsv, lower_green, upper_green)
     return green_mask
 
-def op_absolute_intensity_difference(curr_gray, prev_gray):
-    return cv2.absdiff(curr_gray, prev_gray)
-
 def op_motion_likelihood(prev_gray, curr_gray, next_gray):
+    """Computes a 3-frame temporal difference map by summing |curr - prev| and |next - curr|."""
     delta_B_k = cv2.absdiff(curr_gray, prev_gray)
     delta_B_k_plus_1 = cv2.absdiff(next_gray, curr_gray)
     return cv2.add(delta_B_k, delta_B_k_plus_1)
 
-def op_create_buffered_mask(feature_map, threshold, buffer_size, target_shape):
-    _, mask = cv2.threshold(feature_map, threshold, 255, cv2.THRESH_BINARY)
-    close_kernel = np.ones((5, 5), np.uint8)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
-    kernel = np.ones((buffer_size, buffer_size), np.uint8)
-    binary_mask = cv2.dilate(mask, kernel, iterations=1)
-    upscaled_mask = cv2.resize(binary_mask, (target_shape[1], target_shape[0]), interpolation=cv2.INTER_NEAREST)
-    return upscaled_mask
+def draw_label_with_banner(image_bgr, text, padding=10):
+    """Draws green text inside a solid dark banner anchored at the top-right with inner padding only."""
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = 0.85
+    thickness = 2
+    (text_w, text_h), baseline = cv2.getTextSize(text, font, font_scale, thickness)
 
-def op_cluster_and_box_mask(binary_mask, min_area, merge_dist, padding=30, min_box_size=60, fixed_box_size=None):
-    """
-    Clusters the mask, merges nearby centroids, and draws bounding boxes.
-    Uses connectivity=8 to prevent blocky/upscaled masks from splitting at diagonal corners.
-    Greedy Euclidean Centroid Merging for clustering
-    """
+    img_h, img_w = image_bgr.shape[:2]
+    box_h = text_h + baseline + padding * 2
+    box_w = text_w + padding * 2
+
+    # Bottom-right coordinates (kept for reference):
+    x1 = max(0, img_w - box_w)
+    y1 = max(0, img_h - box_h)
+    x2 = img_w
+    y2 = img_h
+
+    # Top-left coordinates:
+    #x1 = 0
+    #y1 = 0
+    #x2 = min(img_w, box_w)
+    #y2 = min(img_h, box_h)
+
+    # Solid dark background banner + green border
+    cv2.rectangle(image_bgr, (x1, y1), (x2, y2), (20, 20, 20), -1)
+    cv2.rectangle(image_bgr, (x1, y1), (x2, y2), (0, 255, 0), 2)
+
+    # Green text (BGR: 0, 255, 0) with inner padding
+    text_org = (x1 + padding, y1 + padding + text_h)
+    cv2.putText(image_bgr, text, text_org, font, font_scale, (0, 255, 0), thickness, cv2.LINE_AA)
+def annotate_mask(mask, text):
+    """Converts a single-channel mask to BGR and overlays a high-contrast banner label without mutating the mask."""
+    vis = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
+    draw_label_with_banner(vis, text)
+    return vis
+
+def op_cluster_and_box_mask(binary_mask, min_area, merge_dist=MERGE_DIST, min_box_size=128, dilate_size=DEFAULT_DILATE_SIZE):
+    """Extracts 8-connected components above min_area, merges nearby centroids, and draws minimum-sized bounding boxes."""
     num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(binary_mask, connectivity=8)
     valid_components = []
-    
+
     for i in range(1, num_labels):
         area = stats[i, cv2.CC_STAT_AREA]
         if area < min_area:
@@ -83,7 +116,7 @@ def op_cluster_and_box_mask(binary_mask, min_area, merge_dist, padding=30, min_b
             'centroid': (int(centroids[i][0]), int(centroids[i][1])),
             'stat': stats[i].copy()
         })
-        
+
     # --- CENTROID MERGING ---
     merged_groups = []
     for comp in valid_components:
@@ -96,9 +129,9 @@ def op_cluster_and_box_mask(binary_mask, min_area, merge_dist, padding=30, min_b
                     group['centroid'] = (int((cx + gcx) / 2), int((cy + gcy) / 2))
                     x1 = min(group['stat'][cv2.CC_STAT_LEFT], comp['stat'][cv2.CC_STAT_LEFT])
                     y1 = min(group['stat'][cv2.CC_STAT_TOP], comp['stat'][cv2.CC_STAT_TOP])
-                    x2 = max(group['stat'][cv2.CC_STAT_LEFT] + group['stat'][cv2.CC_STAT_WIDTH], 
+                    x2 = max(group['stat'][cv2.CC_STAT_LEFT] + group['stat'][cv2.CC_STAT_WIDTH],
                              comp['stat'][cv2.CC_STAT_LEFT] + comp['stat'][cv2.CC_STAT_WIDTH])
-                    y2 = max(group['stat'][cv2.CC_STAT_TOP] + group['stat'][cv2.CC_STAT_HEIGHT], 
+                    y2 = max(group['stat'][cv2.CC_STAT_TOP] + group['stat'][cv2.CC_STAT_HEIGHT],
                              comp['stat'][cv2.CC_STAT_TOP] + comp['stat'][cv2.CC_STAT_HEIGHT])
                     group['stat'][cv2.CC_STAT_LEFT] = x1
                     group['stat'][cv2.CC_STAT_TOP] = y1
@@ -107,73 +140,96 @@ def op_cluster_and_box_mask(binary_mask, min_area, merge_dist, padding=30, min_b
                     merged = True
                     break
         if not merged:
-            merged_groups.append(comp)
-            
+            merged_groups.append({
+                'centroid': comp['centroid'],
+                'stat': comp['stat'].copy()
+            })
+
     debug_mask = cv2.cvtColor(binary_mask, cv2.COLOR_GRAY2BGR)
     height, width = binary_mask.shape[:2]
     new_mask = np.zeros((height, width), dtype=np.uint8)
-    
+
+    # 1. Draw original centroids BEFORE merging (Orange)
+    for comp in valid_components:
+        ocx, ocy = comp['centroid']
+        cv2.circle(debug_mask, (ocx, ocy), 5, (1, 77, 220), -1)  # Filled orange dot
+        cv2.circle(debug_mask, (ocx, ocy), 6, (0, 0, 0), 1)      # Black border
+
+    # 2. Draw final centroids AFTER merging (Green) + build boxes
     bboxes = []
     for group in merged_groups:
         cx, cy = group['centroid']
-        cv2.circle(debug_mask, (cx, cy), 5, (0, 0, 255), -1)
-        
-        if fixed_box_size is not None and fixed_box_size > 0:
-            # Fixed-size box drawing (for LOW movement)
-            startX = max(0, cx - fixed_box_size // 2)
-            startY = max(0, cy - fixed_box_size // 2)
-            endX = min(width, cx + fixed_box_size // 2)
-            endY = min(height, cy + fixed_box_size // 2)
-        else:
-            # Adaptive box drawing (for NORMAL movement)
-            stat = group['stat']
-            bx = stat[cv2.CC_STAT_LEFT]
-            by = stat[cv2.CC_STAT_TOP]
-            bw = stat[cv2.CC_STAT_WIDTH]
-            bh = stat[cv2.CC_STAT_HEIGHT]
-            
-            if bw < min_box_size:
-                diff = min_box_size - bw
-                bx = max(0, bx - diff // 2)
-                bw = min_box_size
-            if bh < min_box_size:
-                diff = min_box_size - bh
-                by = max(0, by - diff // 2)
-                bh = min_box_size
-                
-            startX = max(0, bx - padding)
-            startY = max(0, by - padding)
-            endX = min(width, bx + bw + padding)
-            endY = min(height, by + bh + padding)
-        
+        cv2.circle(debug_mask, (cx, cy), 5, (0, 255, 0), -1)  # Filled green dot
+        cv2.circle(debug_mask, (cx, cy), 6, (0, 0, 0), 1)    # Black border
+
+        stat = group['stat']
+        bx = stat[cv2.CC_STAT_LEFT]
+        by = stat[cv2.CC_STAT_TOP]
+        bw = stat[cv2.CC_STAT_WIDTH]
+        bh = stat[cv2.CC_STAT_HEIGHT]
+
+        if bw < min_box_size:
+            diff = min_box_size - bw
+            bx = max(0, bx - diff // 2)
+            bw = min_box_size
+        if bh < min_box_size:
+            diff = min_box_size - bh
+            by = max(0, by - diff // 2)
+            bh = min_box_size
+
+        startX = max(0, bx)
+        startY = max(0, by)
+        endX = min(width, bx + bw)
+        endY = min(height, by + bh)
+
         cv2.rectangle(new_mask, (startX, startY), (endX, endY), 255, -1)
         bboxes.append((startX, startY, endX, endY))
-        
+
+    draw_label_with_banner(debug_mask, f"Dilate: {dilate_size} | Area: {min_area} | Centroid: {len(valid_components)} -> {len(merged_groups)}")
+
     return new_mask, debug_mask, bboxes
 
-def op_discard_big_components(binary_mask,      # Input 8-bit binary mask (0 = background, 255 = foreground)
-    erode_size=8,    # Erosion (px) to wipe out small insects while keeping solidified plant leaves
-    dilate_size=35    # Dilation (px) to restore plant shapes (keep close to erode_size so it doesn't cover the whole frame)
-):
-    """
-    Discards components larger than `max_component_size` (in pixels) using 
-    a White Top-Hat transform (Original Mask - Morphological Opening).
-    """
-# 2. Erosion: erases small insects; solidified big plant leaves survive
-    erode_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_size, erode_size))
-    eroded = cv2.erode(binary_mask, erode_kernel, iterations=1)
+def op_erosion(binary_mask, erode_size=15):
+    """Filters small noise via elliptical erosion (skipped if erode_size < 1)."""
+    if erode_size >= 1:
+        erode_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_size, erode_size))
+        return cv2.erode(binary_mask, erode_kernel, iterations=1)
+    return binary_mask
 
-    # 3. Matched Dilation: expands surviving plant cores back to leaf size
-    dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_size, dilate_size))
-    big_plant_zone = cv2.dilate(eroded, dilate_kernel, iterations=1)
-
-    # 4. Subtract big plant zone from the original untouched mask
-    mask = cv2.subtract(binary_mask, big_plant_zone)
-    
-    return mask
+def op_dilation(binary_mask, dilate_size=DEFAULT_DILATE_SIZE):
+    """Expands surviving foreground blobs via elliptical dilation."""
+    if dilate_size >= 1:
+        dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_size, dilate_size))
+        return cv2.dilate(binary_mask, dilate_kernel, iterations=1)
+    return binary_mask
     
 def op_apply_mask_to_frame(frame_bgr, final_mask):
+    """Zeroes out all pixels outside the binary ROI mask."""
     return cv2.bitwise_and(frame_bgr, frame_bgr, mask=final_mask)
+
+def save_pipeline_report(
+    output_dir,
+    inference_times_ms,
+    num_boxes,
+    params,
+    csv_filename="benchmark_results.csv"
+):
+    """Appends a benchmark row (parm, time, box) to a dedicated CSV file."""
+    os.makedirs(output_dir, exist_ok=True)
+    csv_path = os.path.join(output_dir, csv_filename)
+
+    avg_time_ms = sum(inference_times_ms) / len(inference_times_ms) if inference_times_ms else 0.0
+    parm_str = "; ".join(f"{k}={v}" for k, v in params.items())
+
+    file_exists = os.path.isfile(csv_path)
+    with open(csv_path, "a", newline="") as f:
+        writer = csv.writer(f)
+        if not file_exists:
+            writer.writerow(["parm", "time", "box"])
+        writer.writerow([parm_str, f"{avg_time_ms:.4f}", num_boxes])
+
+    print(f"Appended result to CSV: '{csv_path}' -> time={avg_time_ms:.4f} ms, box={num_boxes}")
+    return csv_path
 
 # ==========================================
 # PRODUCTION INFERENCE FUNCTION
@@ -183,17 +239,16 @@ def process_frame(
     orig_shape=None,
     blur_size=DEFAULT_BLUR_SIZE,
     downscale_ratio=DEFAULT_DOWNSCALE_RATIO,
-    threshold=DEFAULT_THRESHOLD,
-    buffer_size=DEFAULT_BUFFER_SIZE,
+    threshold=LOW_MODE_THRESHOLD,
+    dilate_size=DEFAULT_DILATE_SIZE,
     min_cluster_area=MIN_CLUSTER_AREA,
     merge_dist=MERGE_DIST,
-    padding=CROP_PADDING,
     min_box_size=MIN_BOX_SIZE,
     max_coverage_pct=MAX_MASK_COVERAGE_PCT
 ):
     """
     Runs the 3-mode motion detection pipeline in-memory without saving any images.
-    Returns (result_frame, crops) where crops is a list of grayscale ROI numpy arrays.
+    Returns (result_frame, crops) where crops is a list of 128x128 ROI numpy arrays.
     """
     blur_prev = op_blur_and_downscale(frame_prev, blur_size, downscale_ratio)
     blur_curr = op_blur_and_downscale(frame_curr, blur_size, downscale_ratio)
@@ -208,53 +263,43 @@ def process_frame(
 
     likelihood = op_motion_likelihood(gray_prev, gray_curr, gray_next)
 
-    # Initial threshold
-    _, raw_binary_mask = cv2.threshold(likelihood, threshold, 255, cv2.THRESH_BINARY)
-
-    # Apply green mask and remove green pixels
+    # Remove green pixels once before thresholding
     green_mask = op_get_green_mask(blur_curr)
-    clean_mask = raw_binary_mask.copy()
-    clean_mask[green_mask > 0] = 0
+    #likelihood[green_mask > 0] = 0
+
+    # Initial threshold (40) to measure coverage
+    _, mask = cv2.threshold(likelihood, threshold, 255, cv2.THRESH_BINARY)
+    non_zero_count = cv2.countNonZero(mask)
+    if non_zero_count == 0:
+        return None, []
 
     # --- 3-MODE COVERAGE LOGIC ---
-    non_zero_count = cv2.countNonZero(clean_mask)
     coverage_pct = (non_zero_count / total_target_pixels) * 100.0 if total_target_pixels > 0 else 0.0
 
-    bboxes = []
-    final_mask = None
-
-    if coverage_pct > max_coverage_pct:
-        height, width = target_shape
-        bboxes = [(0, 0, width, height)]
-        final_mask = np.ones((height, width), dtype=np.uint8) * 255
-
-    elif coverage_pct < LOW_COVERAGE_PCT:
-        fixed_box_size = 150
-        low_buffer_size = 30
-        base_mask = op_create_buffered_mask(clean_mask, 0, low_buffer_size, target_shape)
-        final_mask, _, bboxes = op_cluster_and_box_mask(
-            base_mask,
-            min_area=min_cluster_area,
-            merge_dist=merge_dist,
-            fixed_box_size=fixed_box_size
-        )
-
+    if coverage_pct < LOW_COVERAGE_PCT:
+        erode_size = LOW_ERODE_SIZE
+    elif coverage_pct <= max_coverage_pct:
+        erode_size = NORMAL_ERODE_SIZE
+        _, mask = cv2.threshold(likelihood, NORMAL_MODE_THRESHOLD, 255, cv2.THRESH_BINARY)
     else:
-        normal_mode_threshold = 75
-        normal_buffer_size = 15
-        _, updated_raw = cv2.threshold(likelihood, normal_mode_threshold, 255, cv2.THRESH_BINARY)
-        updated_clean = updated_raw.copy()
-        updated_clean[green_mask > 0] = 0
+        erode_size = HIGH_ERODE_SIZE
+        _, mask = cv2.threshold(likelihood, HIGH_MODE_THRESHOLD, 255, cv2.THRESH_BINARY)
 
-        updated_base_mask = op_create_buffered_mask(updated_clean, 0, normal_buffer_size, target_shape)
-        final_mask, _, bboxes = op_cluster_and_box_mask(
-            updated_base_mask,
-            min_area=min_cluster_area,
-            merge_dist=merge_dist,
-            padding=padding,
-            min_box_size=min_box_size,
-            fixed_box_size=None
-        )
+    if cv2.countNonZero(mask) == 0:
+        return None, []
+
+    # Op B & C: Erosion & Dilation
+    mask = op_erosion(mask, erode_size=erode_size)
+    mask = op_dilation(mask, dilate_size=dilate_size)
+
+    # Op D: Cluster blobs and draw bounding boxes
+    mask, _, bboxes = op_cluster_and_box_mask(
+        mask,
+        min_area=min_cluster_area,
+        merge_dist=merge_dist,
+        min_box_size=min_box_size,
+        dilate_size=dilate_size
+    )
 
     # Scale outputs to orig_shape if specified and different from processing shape
     if orig_shape is not None and orig_shape[:2] != target_shape:
@@ -262,21 +307,24 @@ def process_frame(
         scale_x = orig_w / target_shape[1]
         scale_y = orig_h / target_shape[0]
 
-        upscaled_final_mask = cv2.resize(final_mask, (orig_w, orig_h), interpolation=cv2.INTER_NEAREST)
+        upscaled_final_mask = cv2.resize(mask, (orig_w, orig_h), interpolation=cv2.INTER_NEAREST)
         base_frame = frame_curr if frame_curr.shape[:2] == (orig_h, orig_w) else cv2.resize(frame_curr, (orig_w, orig_h))
         result_frame = op_apply_mask_to_frame(base_frame, upscaled_final_mask)
 
-        #orig_gray = op_to_grayscale(base_frame)
         crops = []
         for (startX, startY, endX, endY) in bboxes:
             sx = max(0, int(startX * scale_x))
             sy = max(0, int(startY * scale_y))
             ex = min(orig_w, int(endX * scale_x))
             ey = min(orig_h, int(endY * scale_y))
-            crops.append(base_frame[sy:ey, sx:ex])
+            crop = cv2.resize(base_frame[sy:ey, sx:ex], (CROP_SIZE, CROP_SIZE), interpolation=cv2.INTER_LINEAR)
+            crops.append(crop)
     else:
-        result_frame = op_apply_mask_to_frame(blur_curr, final_mask)
-        crops = [gray_curr[startY:endY, startX:endX] for (startX, startY, endX, endY) in bboxes]
+        result_frame = op_apply_mask_to_frame(blur_curr, mask)
+        crops = [
+            cv2.resize(gray_curr[startY:endY, startX:endX], (CROP_SIZE, CROP_SIZE), interpolation=cv2.INTER_LINEAR)
+            for (startX, startY, endX, endY) in bboxes
+        ]
 
     return result_frame, crops
 
@@ -299,20 +347,42 @@ def setup_folder(folder_path):
             except Exception as e:
                 print(f"Failed to delete {file_path}. Reason: {e}")
 
-def run_pipeline_test(input_dir, output_dir, save_intermediate=True):
+def run_pipeline_test(
+    input_dir,
+    output_dir,
+    save_intermediate=False,
+    num_runs=1,
+    low_coverage_pct=LOW_COVERAGE_PCT,
+    high_coverage_pct=HIGH_COVERAGE_PCT,
+    blur_size=DEFAULT_BLUR_SIZE,
+    downscale_ratio=DEFAULT_DOWNSCALE_RATIO,
+    low_mode_threshold=LOW_MODE_THRESHOLD,
+    normal_mode_threshold=NORMAL_MODE_THRESHOLD,
+    high_mode_threshold=HIGH_MODE_THRESHOLD,
+    low_erode_size=LOW_ERODE_SIZE,
+    normal_erode_size=NORMAL_ERODE_SIZE,
+    high_erode_size=HIGH_ERODE_SIZE,
+    dilate_size=DEFAULT_DILATE_SIZE,
+    min_cluster_area=MIN_CLUSTER_AREA,
+    merge_dist=MERGE_DIST,
+    min_box_size=MIN_BOX_SIZE,
+    crop_size=CROP_SIZE
+):
+    os.makedirs(output_dir, exist_ok=True)
+    run_img_dir = os.path.join(output_dir, f"area_{min_cluster_area}_dilate_{dilate_size}")
     if save_intermediate:
-        setup_folder(output_dir)
+        setup_folder(run_img_dir)
 
     if not os.path.exists(input_dir):
         print(f"Error: Directory '{input_dir}' does not exist.")
-        return
+        return None
 
     valid_extensions = ('.png', '.jpg', '.jpeg', '.bmp', '.tiff')
     frame_files = sorted([f for f in os.listdir(input_dir) if f.lower().endswith(valid_extensions)])
 
     if len(frame_files) < 3:
         print(f"Error: Found only {len(frame_files)} frames. At least 3 are required.")
-        return
+        return None
 
     print(f"Found frames: {frame_files[:3]}")
     
@@ -320,85 +390,152 @@ def run_pipeline_test(input_dir, output_dir, save_intermediate=True):
     frame_curr = cv2.imread(os.path.join(input_dir, frame_files[1]))
     frame_next = cv2.imread(os.path.join(input_dir, frame_files[2]))
 
-    # Parameters
-    blur_size = 5
-    downscale_ratio = 0.75
-    threshold = 40
-    max_component_size = 40
-    buffer_size = 25
-    min_cluster_area = 1000
-    merge_dist = 120
-    padding = 30
-    min_box_size = 100
+    print(f"Starting 3-mode pipeline test execution ({num_runs} run(s))...")
+    inference_times_ms = []
+    result_frame = None
+    bboxes = []
+    coverage_pct = 0.0
+    mode = "NONE"
+    active_threshold = low_mode_threshold
+    erode_size = low_erode_size
 
-    print("Starting simplified pipeline test execution...")
-    start_time = time.perf_counter()
+    saved_stages = {}
 
-    # 1. Pre-processing
-    blur_prev = op_blur_and_downscale(frame_prev, blur_size, downscale_ratio)
-    blur_curr = op_blur_and_downscale(frame_curr, blur_size, downscale_ratio)
-    blur_next = op_blur_and_downscale(frame_next, blur_size, downscale_ratio)
-    target_shape = blur_curr.shape[:2]
+    for run_idx in range(num_runs):
+        capture_this_run = save_intermediate and (run_idx == 0)
+        start_time = time.perf_counter()
 
-    if save_intermediate:
-        cv2.imwrite(os.path.join(output_dir, "01_blur_downscale_curr.png"), blur_curr)
+        # 1. Pre-processing
+        blur_prev = op_blur_and_downscale(frame_prev, blur_size, downscale_ratio)
+        blur_curr = op_blur_and_downscale(frame_curr, blur_size, downscale_ratio)
+        blur_next = op_blur_and_downscale(frame_next, blur_size, downscale_ratio)
 
-    gray_prev = op_to_grayscale(blur_prev)
-    gray_curr = op_to_grayscale(blur_curr)
-    gray_next = op_to_grayscale(blur_next)
+        gray_prev = op_to_grayscale(blur_prev)
+        gray_curr = op_to_grayscale(blur_curr)
+        gray_next = op_to_grayscale(blur_next)
 
-    if save_intermediate:
-        cv2.imwrite(os.path.join(output_dir, "02_grayscale_curr.png"), gray_curr)
+        # 2. Motion Likelihood & Initial Coverage Check
+        likelihood = op_motion_likelihood(gray_prev, gray_curr, gray_next)
 
-    # 2. Motion Likelihood -> Initialize unified `mask` variable
-    likelihood = op_motion_likelihood(gray_prev, gray_curr, gray_next)
-    if save_intermediate:
-        cv2.imwrite(os.path.join(output_dir, "03_motion_likelihood.png"), likelihood)
+        _, mask = cv2.threshold(likelihood, low_mode_threshold, 255, cv2.THRESH_BINARY)
 
-    _, mask = cv2.threshold(likelihood, threshold, 255, cv2.THRESH_BINARY)
-    if save_intermediate:
-        cv2.imwrite(os.path.join(output_dir, "04_threshold_mask.png"), mask)
+        green_mask = op_get_green_mask(blur_curr)
+        mask[green_mask > 0] = 0
 
-    # Op B: Discard big components (White Top-Hat)
-    mask = op_discard_big_components(mask)
-    if save_intermediate:
-        cv2.imwrite(os.path.join(output_dir, "06_mask_no_big_components.png"), mask)
+        total_pixels = mask.shape[0] * mask.shape[1]
+        non_zero_count = cv2.countNonZero(mask)
+        if non_zero_count == 0:
+            print("Threshold mask is completely black (0 pixels). Frame discarded.")
+            return None
 
-    # Op C: Morphological closing & dilation buffer
-    mask = op_create_buffered_mask(mask, threshold=0, buffer_size=buffer_size, target_shape=target_shape)
-    if save_intermediate:
-        cv2.imwrite(os.path.join(output_dir, "07_mask_buffered.png"), mask)
+        coverage_pct = (non_zero_count / total_pixels) * 100.0 if total_pixels > 0 else 0.0
 
-    # Op D: Cluster blobs and draw bounding boxes
-    mask, debug_mask, bboxes = op_cluster_and_box_mask(
-        mask,
-        min_area=min_cluster_area,
-        merge_dist=merge_dist,
-        padding=padding,
-        min_box_size=min_box_size,
-        fixed_box_size=None
+        # --- 3-MODE SELECTION ---
+        if coverage_pct < low_coverage_pct:
+            mode = "LOW"
+            active_threshold = low_mode_threshold
+            erode_size = low_erode_size
+        elif coverage_pct <= high_coverage_pct:
+            mode = "NORMAL"
+            active_threshold = normal_mode_threshold
+            erode_size = normal_erode_size
+            _, mask = cv2.threshold(likelihood, active_threshold, 255, cv2.THRESH_BINARY)
+        else:
+            mode = "HIGH"
+            active_threshold = high_mode_threshold
+            erode_size = high_erode_size
+            _, mask = cv2.threshold(likelihood, active_threshold, 255, cv2.THRESH_BINARY)
+
+        if cv2.countNonZero(mask) == 0:
+            print(f"Threshold mask in {mode} mode is completely black (0 pixels). Frame discarded.")
+            return None
+
+        thresh_mask_copy = mask.copy() if capture_this_run else None
+
+        # Op B: Erosion
+        mask = op_erosion(mask, erode_size=erode_size)
+        eroded_mask_copy = mask.copy() if capture_this_run else None
+
+        # Op C: Dilation
+        mask = op_dilation(mask, dilate_size=dilate_size)
+
+        # Op D: Cluster blobs and draw bounding boxes
+        mask, debug_mask, bboxes = op_cluster_and_box_mask(
+            mask,
+            min_area=min_cluster_area,
+            merge_dist=merge_dist,
+            min_box_size=min_box_size,
+            dilate_size=dilate_size
+        )
+
+        # 3. Apply final `mask` to frame
+        result_frame = op_apply_mask_to_frame(blur_curr, mask)
+
+        end_time = time.perf_counter()
+        run_time_ms = (end_time - start_time) * 1000.0
+        inference_times_ms.append(run_time_ms)
+
+        if capture_this_run:
+            saved_stages = {
+                "likelihood": likelihood,
+                "thresh_mask": thresh_mask_copy,
+                "eroded_mask": eroded_mask_copy,
+                "debug_mask": debug_mask,
+                "result_frame": result_frame.copy(),
+                "bboxes": list(bboxes)
+            }
+
+    # --- WRITE INTERMEDIATE & FINAL IMAGES OUTSIDE TIMING ---
+    if save_intermediate and saved_stages:
+        cv2.imwrite(os.path.join(run_img_dir, "01_motion_likelihood.png"), saved_stages["likelihood"])
+
+        thresh_vis = annotate_mask(
+            saved_stages["thresh_mask"],
+            f"Mode: {mode} | Threshold: {active_threshold} (Cov: {coverage_pct:.2f}%)"
+        )
+        cv2.imwrite(os.path.join(run_img_dir, "02_threshold_mask.png"), thresh_vis)
+
+        erode_vis = annotate_mask(
+            saved_stages["eroded_mask"],
+            f"Mode: {mode} | Erode Size: {erode_size}"
+        )
+        cv2.imwrite(os.path.join(run_img_dir, "03_eroded_mask.png"), erode_vis)
+
+        cv2.imwrite(os.path.join(run_img_dir, "04_dilated_centroids.png"), saved_stages["debug_mask"])
+
+        vis_result = saved_stages["result_frame"]
+        for (startX, startY, endX, endY) in saved_stages["bboxes"]:
+            cv2.rectangle(vis_result, (startX, startY), (endX, endY), (0, 0, 255), 2)
+        cv2.imwrite(os.path.join(run_img_dir, "05_final_result.png"), vis_result)
+
+    avg_inference_ms = sum(inference_times_ms) / len(inference_times_ms)
+    print(f"Coverage: {coverage_pct:.4f}% -> Mode: {mode}")
+    print(f"--> Average Inference Time ({num_runs} runs): {avg_inference_ms:.2f} ms")
+
+    params_used = {
+        "LOW_COVERAGE_PCT": low_coverage_pct,
+        "HIGH_COVERAGE_PCT": high_coverage_pct,
+        "BLUR_SIZE": blur_size,
+        "DOWNSCALE_RATIO": downscale_ratio,
+        "LOW_MODE_THRESHOLD": low_mode_threshold,
+        "NORMAL_MODE_THRESHOLD": normal_mode_threshold,
+        "HIGH_MODE_THRESHOLD": high_mode_threshold,
+        "LOW_ERODE_SIZE": low_erode_size,
+        "NORMAL_ERODE_SIZE": normal_erode_size,
+        "HIGH_ERODE_SIZE": high_erode_size,
+        "DILATE_SIZE": dilate_size,
+        "MIN_CLUSTER_AREA": min_cluster_area,
+        "MERGE_DIST": merge_dist,
+        "MIN_BOX_SIZE": min_box_size,
+        "CROP_SIZE": crop_size
+    }
+
+    save_pipeline_report(
+        output_dir=output_dir,
+        inference_times_ms=inference_times_ms,
+        num_boxes=len(bboxes),
+        params=params_used
     )
-    if save_intermediate:
-        cv2.imwrite(os.path.join(output_dir, "08_centroids_debug.png"), debug_mask)
-        cv2.imwrite(os.path.join(output_dir, "09_final_mask.png"), mask)
-
-    # =========================================================================
-
-    # 3. Apply final `mask` to frame & save crops
-    result_frame = op_apply_mask_to_frame(blur_curr, mask)
-
-    if save_intermediate:
-        cv2.imwrite(os.path.join(output_dir, "10_final_result.png"), result_frame)
-
-        for idx, (startX, startY, endX, endY) in enumerate(bboxes):
-            crop = gray_curr[startY:endY, startX:endX]
-            cv2.imwrite(os.path.join(output_dir, f"11_yolo_crop_gray_{idx}.png"), crop)
-        print(f"Total clusters/boxes found: {len(bboxes)}")
-        print(f"All intermediate frames saved to: '{output_dir}'")
-
-    end_time = time.perf_counter()
-    inference_time_ms = (end_time - start_time) * 1000.0
-    print(f"--> Frame Inference Time: {inference_time_ms:.2f} ms")
     
     return result_frame
 
@@ -408,5 +545,12 @@ def run_pipeline_test(input_dir, output_dir, save_intermediate=True):
 if __name__ == "__main__":
     INPUT_DIR = os.path.join("PipelineTest", "TestFrames")
     OUTPUT_DIR = os.path.join("PipelineTest", "PipelineTestRes")
-    
-    run_pipeline_test(INPUT_DIR, OUTPUT_DIR, save_intermediate=True)
+
+    # Reset CSV before running the batch of tests
+    csv_file = os.path.join(OUTPUT_DIR, "benchmark_results.csv")
+    if os.path.exists(csv_file):
+        os.remove(csv_file)
+
+    run_pipeline_test(INPUT_DIR, OUTPUT_DIR, min_cluster_area=250, dilate_size=20, save_intermediate=True, num_runs=1000)
+    run_pipeline_test(INPUT_DIR, OUTPUT_DIR, min_cluster_area=500, dilate_size=45, save_intermediate=True, num_runs=1000)
+    run_pipeline_test(INPUT_DIR, OUTPUT_DIR, min_cluster_area=1000, dilate_size=70, save_intermediate=True, num_runs=1000)
