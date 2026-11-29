@@ -27,28 +27,16 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_RUNS_DIR = SCRIPT_DIR / "runs"
 CLS_RUNS_DIR = PROJECT_RUNS_DIR / "classify"
 
-# --- Default Trained Classifier Weights ---
-CLS_WEIGHTS_MAP = {
-    "yolo11": {
-        "main": CLS_RUNS_DIR / "yolo11n_cls_main_combined" / "weights" / "best.pt",
-        "pretrain": CLS_RUNS_DIR / "yolo11n_cls_binary_pretrain" / "weights" / "best.pt",
-    },
-    "yolov8": {
-        "main": CLS_RUNS_DIR / "yolov8n_cls_main_combined" / "weights" / "best.pt",
-        "pretrain": CLS_RUNS_DIR / "yolov8n_cls_binary_pretrain" / "weights" / "best.pt",
-    },
-    "mobilenetv2": {
-        "main": CLS_RUNS_DIR / "mobilenetv2_cls_main_combined" / "weights" / "best.pt",
-        "pretrain": CLS_RUNS_DIR / "mobilenetv2_cls_binary_pretrain" / "weights" / "best.pt",
-    },
-}
+# --- Default Trained Main Classifier Weights ---
+YOLO11_MAIN_WEIGHTS = CLS_RUNS_DIR / "yolo11n_cls_main_combined" / "weights" / "best.pt"
+YOLOV8_MAIN_WEIGHTS = CLS_RUNS_DIR / "yolov8n_cls_main_combined" / "weights" / "best.pt"
+MOBILENETV2_MAIN_WEIGHTS = CLS_RUNS_DIR / "mobilenetv2_cls_main_combined" / "weights" / "best.pt"
 
 # --- Default Trained Detector Weights ---
 DEFAULT_DET_WEIGHTS = PROJECT_RUNS_DIR / "detect" / "yolov5nu_ecostack_ami" / "weights" / "best.pt"
 
 # --- Dataset Paths ---
 COMBINED_BINARY_DIR = PROCESSED_BASE_DIR / "combined_cls_binary"
-BINARY_PRETRAIN_DIR = PROCESSED_BASE_DIR / "inat_pretrain_cls_binary"
 INAT_BINARY_DIR = PROCESSED_BASE_DIR / "inat_cls_binary"
 AMI_BINARY_DIR = PROCESSED_BASE_DIR / "ami_trap_cls_binary"
 ECOSTACK_BINARY_DIR = PROCESSED_BASE_DIR / "ecostack_cls_binary"
@@ -72,7 +60,7 @@ DEFAULT_DET_CONF_THRESHOLD = 0.25
 # ==========================================
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Evaluate YOLO11, YOLOv8, MobileNetV2 classifiers and/or YOLO object detectors."
+        description="Evaluate YOLO11, YOLOv8, MobileNetV2 main classifiers and/or YOLO object detectors."
     )
     parser.add_argument(
         "--mode",
@@ -84,16 +72,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--model",
         type=str,
-        choices=["yolo11", "yolov8", "mobilenetv2", "all"],
+        choices=["yolo11", "yolov8", "yolo", "mobilenetv2", "all"],
         default="all",
-        help="Classifier architecture(s) to evaluate (default: all)",
-    )
-    parser.add_argument(
-        "--stage",
-        type=str,
-        choices=["main", "pretrain", "both"],
-        default="main",
-        help="Which trained stage checkpoint to evaluate: 'main', 'pretrain', or 'both' (default: main)",
+        help="Classifier architecture(s) to evaluate: 'yolo11', 'yolov8', 'yolo', 'mobilenetv2', or 'all' (default: all)",
     )
     parser.add_argument(
         "--cls-dataset",
@@ -307,7 +288,6 @@ def test_classifier(
     if not dir_has_images(eval_dir):
         raise FileNotFoundError(f"No images found for split '{eval_split}' in {dataset_dir}")
 
-    # Detect whether checkpoint is MobileNetV2 (dict with 'model_state_dict') or Ultralytics YOLO
     raw_ckpt = torch.load(resolved_weights, map_location="cpu", weights_only=False)
     is_mobilenet = isinstance(raw_ckpt, dict) and "model_state_dict" in raw_ckpt
     del raw_ckpt
@@ -485,7 +465,6 @@ def test_detector(
     print(f"\nLoading detection model for testing: {resolved_weights}")
     model = YOLO(str(resolved_weights))
 
-    # 1. Compute box-level Precision, Recall, F1, and mAP50
     print(f"Running box-level validation metrics on '{eval_split}' split...")
     metrics = model.val(
         data=str(yaml_path),
@@ -502,7 +481,6 @@ def test_detector(
     box_f1 = (2 * box_precision * box_recall) / (box_precision + box_recall) if (box_precision + box_recall) > 0 else 0.0
     box_map50 = float(metrics.box.map50)
 
-    # 2. Compute image-level binary Accuracy, Precision, Recall, F1 & Confusion Matrix
     all_eval_images = sorted(
         img
         for d in eval_image_dirs
@@ -581,51 +559,64 @@ def test_detector(
 
 
 # ==========================================
-# 6. MAIN EVALUATION RUNNER
-# Usage:
-#   python test_models.py --mode cls --model all --stage main --imgsz 96
-#   python test_models.py --mode cls --model mobilenetv2 --stage both --imgsz 96
-#   python test_models.py --mode det
+# 6. MAIN EVALUATION PIPELINE
+#   python test_models.py --model yolo11
+#   python test_models.py --model yolov8
+#   python test_models.py --model mobilenetv2
+#   For testing all available main models, use "all" or skip the arg:
+#   python test_models.py
 # ==========================================
 if __name__ == "__main__":
     args = parse_args()
 
     if args.mode in ("cls", "all"):
-        models_to_eval = ["yolo11", "yolov8", "mobilenetv2"] if args.model == "all" else [args.model]
-        stages_to_eval = ["main", "pretrain"] if args.stage == "both" else [args.stage]
+        eval_results: dict[str, dict] = {}
 
-        summary_rows: list[tuple[str, dict]] = []
-
-        for m_name in models_to_eval:
-            for stg in stages_to_eval:
-                w_path = CLS_WEIGHTS_MAP[m_name][stg]
-                if not w_path.exists():
-                    print(f"\n[SKIP] Weights not found for {m_name} ({stg}): {w_path}")
-                    continue
-
-                ds_dir = (
-                    BINARY_PRETRAIN_DIR
-                    if (stg == "pretrain" and args.cls_dataset == COMBINED_BINARY_DIR)
-                    else args.cls_dataset
-                )
-                res = test_classifier(
-                    weights_path=w_path,
-                    dataset_dir=ds_dir,
+        if args.model in ("yolo11", "yolo", "all"):
+            if YOLO11_MAIN_WEIGHTS.exists():
+                eval_results["YOLO11-cls"] = test_classifier(
+                    weights_path=YOLO11_MAIN_WEIGHTS,
+                    dataset_dir=args.cls_dataset,
                     imgsz=args.imgsz,
                     batch_size=args.batch,
                     positive_label=args.positive_label,
                 )
-                summary_rows.append((f"{m_name} ({stg})", res))
+            else:
+                print(f"\n[SKIP] YOLO11-cls main weights not found: {YOLO11_MAIN_WEIGHTS}")
 
-        if len(summary_rows) > 1:
+        if args.model in ("yolov8", "yolo", "all"):
+            if YOLOV8_MAIN_WEIGHTS.exists():
+                eval_results["YOLOv8-cls"] = test_classifier(
+                    weights_path=YOLOV8_MAIN_WEIGHTS,
+                    dataset_dir=args.cls_dataset,
+                    imgsz=args.imgsz,
+                    batch_size=args.batch,
+                    positive_label=args.positive_label,
+                )
+            else:
+                print(f"\n[SKIP] YOLOv8-cls main weights not found: {YOLOV8_MAIN_WEIGHTS}")
+
+        if args.model in ("mobilenetv2", "all"):
+            if MOBILENETV2_MAIN_WEIGHTS.exists():
+                eval_results["MobileNetV2"] = test_classifier(
+                    weights_path=MOBILENETV2_MAIN_WEIGHTS,
+                    dataset_dir=args.cls_dataset,
+                    imgsz=args.imgsz,
+                    batch_size=args.batch,
+                    positive_label=args.positive_label,
+                )
+            else:
+                print(f"\n[SKIP] MobileNetV2 main weights not found: {MOBILENETV2_MAIN_WEIGHTS}")
+
+        if len(eval_results) > 1:
             print("\n" + "=" * 78)
-            print("CLASSIFICATION COMPARISON SUMMARY")
+            print("MAIN MODELS COMPARISON SUMMARY")
             print("=" * 78)
-            print(f"{'Model':<24} | {'Acc':>7} | {'Prec':>7} | {'Rec':>7} | {'F1':>7} | {'FPS':>7}")
+            print(f"{'Model':<18} | {'Acc':>7} | {'Prec':>7} | {'Rec':>7} | {'F1':>7} | {'FPS':>7}")
             print("-" * 78)
-            for label, r in summary_rows:
+            for model_name, r in eval_results.items():
                 print(
-                    f"{label:<24} | {r['acc']*100:>6.2f}% | {r['precision']*100:>6.2f}% | "
+                    f"{model_name:<18} | {r['acc']*100:>6.2f}% | {r['precision']*100:>6.2f}% | "
                     f"{r['recall']*100:>6.2f}% | {r['f1']*100:>6.2f}% | {r['fps']:>7.1f}"
                 )
             print("=" * 78)
