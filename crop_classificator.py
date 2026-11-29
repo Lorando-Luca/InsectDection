@@ -25,7 +25,7 @@ WEIGHTS_MAP = {
 }
 
 # --- Input & Output Directories ---
-CROPS_DIR = SCRIPT_DIR / "ProcessedFrames" / "YOLO_Crops_Output"
+CROPS_DIR = SCRIPT_DIR / "ProcessedFrames" / "Crops_Output"
 OUTPUT_DIR = SCRIPT_DIR / "ProcessedFrames" / "Classified_Crops_Output"
 
 # --- Inference Hyperparameters ---
@@ -92,50 +92,9 @@ def save_image(path: Path, img: np.ndarray) -> None:
 
 def preprocess_downscale_grayscale(img: np.ndarray, target_size: int) -> np.ndarray:
     """
-    1. Downscales image to (target_size x target_size) using INTER_AREA.
-    2. Converts to grayscale and duplicates across 3 channels for inference.
+    Downscales image to (target_size x target_size) using INTER_AREA.
     """
-    resized = cv2.resize(img, (target_size, target_size), interpolation=cv2.INTER_AREA)
-    gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
-    return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
-
-
-def annotate_image(
-    rgb_img: np.ndarray,
-    pred_label: str,
-    confidence: float,
-) -> np.ndarray:
-    """Draws a readable label + confidence badge on the top-left of the original RGB image."""
-    annotated = rgb_img.copy()
-    h, w = annotated.shape[:2]
-
-    font = cv2.FONT_HERSHEY_SIMPLEX
-    font_scale = max(0.4, min(w, h) / 300.0)
-    thickness = max(1, int(round(font_scale * 2)))
-
-    text = f"{pred_label.upper()}: {confidence * 100:.1f}%"
-    (text_w, text_h), baseline = cv2.getTextSize(text, font, font_scale, thickness)
-
-    pad = max(4, int(round(font_scale * 8)))
-    box_w = min(w, text_w + pad * 2)
-    box_h = min(h, text_h + baseline + pad * 2)
-
-    # Green background for positive, red for negative (BGR format)
-    bg_color = (34, 139, 34) if pred_label == "positive" else (0, 0, 200)
-    text_color = (255, 255, 255)
-
-    cv2.rectangle(annotated, (0, 0), (box_w, box_h), bg_color, thickness=-1)
-    cv2.putText(
-        annotated,
-        text,
-        (pad, text_h + pad),
-        font,
-        font_scale,
-        text_color,
-        thickness,
-        lineType=cv2.LINE_AA,
-    )
-    return annotated
+    return cv2.resize(img, (target_size, target_size), interpolation=cv2.INTER_AREA)
 
 
 def _load_mobilenetv2(weights_path: Path, device: torch.device) -> tuple[nn.Module, dict[int, str]]:
@@ -157,7 +116,127 @@ def _load_mobilenetv2(weights_path: Path, device: torch.device) -> tuple[nn.Modu
 
 
 # ==========================================
-# 4. BATCH CLASSIFICATION INFERENCE & EXPORT
+# 4. REUSABLE MODEL LOADER & BUFFER INFERENCE
+# ==========================================
+def load_classifier(weights_path: str | Path) -> dict:
+    """Loads a YOLO-cls or MobileNetV2 model once and returns a reusable context dict."""
+    resolved_weights = resolve_weights_file(weights_path)
+    if resolved_weights is None:
+        raise FileNotFoundError(f"Model weights not found at: {weights_path}")
+
+    raw_ckpt = torch.load(resolved_weights, map_location="cpu", weights_only=False)
+    is_mobilenet = isinstance(raw_ckpt, dict) and "model_state_dict" in raw_ckpt
+    del raw_ckpt
+
+    if is_mobilenet:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        model, class_names = _load_mobilenetv2(resolved_weights, device)
+        arch_name = f"MobileNetV2 ({device})"
+        normalize = transforms.Normalize(
+            mean=[0.485, 0.456, 0.406],
+            std=[0.229, 0.224, 0.225],
+        )
+    else:
+        device = None
+        normalize = None
+        model = YOLO(str(resolved_weights))
+        if model.task != "classify":
+            raise ValueError(f"Expected a 'classify' model, got '{model.task}'.")
+        class_names = model.names
+        arch_name = "YOLO-cls"
+
+    positive_idx = next((idx for idx, name in class_names.items() if name == "positive"), None)
+    if positive_idx is None:
+        raise ValueError(f"Class 'positive' not found in model classes: {class_names}")
+    negative_idx = next((idx for idx, name in class_names.items() if name == "negative"), None)
+
+    print(f"[MODEL LOADED] {resolved_weights} | {arch_name} | Classes: {class_names}")
+
+    return {
+        "model": model,
+        "is_mobilenet": is_mobilenet,
+        "device": device,
+        "normalize": normalize,
+        "arch_name": arch_name,
+        "positive_idx": positive_idx,
+        "negative_idx": negative_idx,
+    }
+
+
+def classify_crop_buffer(
+    classifier_ctx: dict,
+    crop_buffer: list[tuple[str, np.ndarray]],
+    imgsz: int = CLS_IMGSZ,
+    conf_threshold: float = CONF_THRESHOLD,
+) -> list[dict]:
+    """
+    Runs batch inference directly on an in-memory list of (crop_filename, bgr_crop) items
+    using a pre-loaded classifier context. Returns raw unannotated crops.
+    """
+    if not crop_buffer:
+        return []
+
+    model_input_batch = [
+        preprocess_downscale_grayscale(crop_bgr, target_size=imgsz)
+        for _, crop_bgr in crop_buffer
+    ]
+
+    if classifier_ctx["is_mobilenet"]:
+        device = classifier_ctx["device"]
+        normalize = classifier_ctx["normalize"]
+        tensors = []
+        for bgr_img in model_input_batch:
+            rgb_img = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
+            t = torch.from_numpy(rgb_img).permute(2, 0, 1).float().div_(255.0)
+            tensors.append(normalize(t))
+        batch_tensor = torch.stack(tensors).to(device)
+
+        with torch.no_grad():
+            logits = classifier_ctx["model"](batch_tensor)
+            probs_tensor = torch.softmax(logits, dim=1)
+            batch_probs = list(probs_tensor.cpu().numpy())
+    else:
+        results = classifier_ctx["model"].predict(
+            source=model_input_batch,
+            imgsz=imgsz,
+            batch=len(model_input_batch),
+            stream=True,
+            verbose=False,
+        )
+        batch_probs = [res.probs.data.cpu().numpy() for res in results]
+
+    pos_idx = classifier_ctx["positive_idx"]
+    neg_idx = classifier_ctx["negative_idx"]
+    predictions = []
+
+    for (orig_name, raw_rgb_img), probs in zip(crop_buffer, batch_probs):
+        positive_prob = float(probs[pos_idx])
+        negative_prob = float(probs[neg_idx]) if neg_idx is not None else (1.0 - positive_prob)
+
+        if positive_prob >= conf_threshold:
+            pred_label = "positive"
+            pred_conf = positive_prob
+        else:
+            pred_label = "negative"
+            pred_conf = negative_prob
+
+        saved_name = f"{pred_label}_{pred_conf:.2f}_{orig_name}"
+
+        predictions.append({
+            "original_filename": orig_name,
+            "saved_filename": saved_name,
+            "predicted_class": pred_label,
+            "confidence": pred_conf,
+            "positive_prob": positive_prob,
+            "negative_prob": negative_prob,
+            "image": raw_rgb_img,
+        })
+
+    return predictions
+
+
+# ==========================================
+# 5. DEBUG FOLDER INFERENCE & EXPORT
 # ==========================================
 def run_inference_and_export(
     weights_path: str | Path,
@@ -166,15 +245,15 @@ def run_inference_and_export(
     imgsz: int = CLS_IMGSZ,
     batch_size: int = BATCH_SIZE,
     conf_threshold: float = CONF_THRESHOLD,
-    save_annotated: bool = True,
+    save_images: bool = True,
 ) -> None:
     """
-    Runs batch inference on a folder of images using either a YOLO or MobileNetV2
-    binary classification model, exports sorted annotated RGB images into positive/ and negative/
-    folders, and writes predictions.csv. Skips if weights are not found.
+    Debug/standalone runner: loads weights, runs batch inference on a folder of images,
+    exports sorted clean RGB images into positive/ and negative/ folders, and writes predictions.csv.
     """
-    resolved_weights = resolve_weights_file(weights_path)
-    if resolved_weights is None:
+    try:
+        classifier_ctx = load_classifier(weights_path)
+    except FileNotFoundError:
         print(f"\n[SKIP] Model weights not found at: {weights_path}")
         return
 
@@ -192,41 +271,13 @@ def run_inference_and_export(
         print(f"No images found in {in_root}")
         return
 
-    # Auto-detect MobileNetV2 vs Ultralytics YOLO checkpoint
-    raw_ckpt = torch.load(resolved_weights, map_location="cpu", weights_only=False)
-    is_mobilenet = isinstance(raw_ckpt, dict) and "model_state_dict" in raw_ckpt
-    del raw_ckpt
-
-    print(f"\nLoading model: {resolved_weights}")
-
-    if is_mobilenet:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        mn_model, class_names = _load_mobilenetv2(resolved_weights, device)
-        arch_name = f"MobileNetV2 ({device})"
-        mn_normalize = transforms.Normalize(
-            mean=[0.485, 0.456, 0.406],
-            std=[0.229, 0.224, 0.225],
-        )
-    else:
-        yolo_model = YOLO(str(resolved_weights))
-        if yolo_model.task != "classify":
-            raise ValueError(f"Expected a 'classify' model, got '{yolo_model.task}'.")
-        class_names = yolo_model.names
-        arch_name = "YOLO-cls"
-
-    print(f"Architecture: {arch_name} | Classes: {class_names}")
-
-    positive_idx = next((idx for idx, name in class_names.items() if name == "positive"), None)
-    if positive_idx is None:
-        raise ValueError(f"Class 'positive' not found in model classes: {class_names}")
-    negative_idx = next((idx for idx, name in class_names.items() if name == "negative"), None)
-
+    arch_name = classifier_ctx["arch_name"]
     out_root.mkdir(parents=True, exist_ok=True)
     csv_path = out_root / "predictions.csv"
 
     print(
         f"Processing {len(crop_files):,} images in batches of {batch_size} "
-        f"(inference on {imgsz}x{imgsz} grayscale, saving annotated RGB)...\n"
+        f"(inference on {imgsz}x{imgsz}, saving clean RGB crops)...\n"
     )
 
     counts = {"positive": 0, "negative": 0, "skipped": 0}
@@ -246,82 +297,40 @@ def run_inference_and_export(
         with tqdm(total=len(crop_files), desc=f"Inference [{arch_name}]", unit="img") as pbar:
             for start in range(0, len(crop_files), batch_size):
                 batch_paths = crop_files[start : start + batch_size]
-
-                valid_paths: list[Path] = []
-                raw_rgb_batch: list[np.ndarray] = []
-                model_input_batch: list[np.ndarray] = []
+                in_memory_batch: list[tuple[str, np.ndarray]] = []
 
                 for crop_path in batch_paths:
                     try:
                         raw_rgb = read_image(crop_path)
-                        model_input = preprocess_downscale_grayscale(raw_rgb, target_size=imgsz)
-                        valid_paths.append(crop_path)
-                        raw_rgb_batch.append(raw_rgb)
-                        model_input_batch.append(model_input)
+                        in_memory_batch.append((crop_path.name, raw_rgb))
                     except ValueError as err:
                         counts["skipped"] += 1
                         tqdm.write(f"[WARNING] Skipping unreadable image: {err}")
                         pbar.update(1)
 
-                if not model_input_batch:
-                    continue
+                preds = classify_crop_buffer(
+                    classifier_ctx=classifier_ctx,
+                    crop_buffer=in_memory_batch,
+                    imgsz=imgsz,
+                    conf_threshold=conf_threshold,
+                )
 
-                batch_probs: list[np.ndarray] = []
-
-                if is_mobilenet:
-                    tensors = []
-                    for bgr_img in model_input_batch:
-                        rgb_img = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
-                        t = torch.from_numpy(rgb_img).permute(2, 0, 1).float().div_(255.0)
-                        tensors.append(mn_normalize(t))
-                    batch_tensor = torch.stack(tensors).to(device)
-
-                    with torch.no_grad():
-                        logits = mn_model(batch_tensor)
-                        probs_tensor = torch.softmax(logits, dim=1)
-                        batch_probs = list(probs_tensor.cpu().numpy())
-                else:
-                    results = yolo_model.predict(
-                        source=model_input_batch,
-                        imgsz=imgsz,
-                        batch=len(model_input_batch),
-                        stream=True,
-                        verbose=False,
-                    )
-                    batch_probs = [res.probs.data.cpu().numpy() for res in results]
-
-                for crop_path, raw_rgb_img, probs in zip(valid_paths, raw_rgb_batch, batch_probs):
-                    positive_prob = float(probs[positive_idx])
-                    negative_prob = (
-                        float(probs[negative_idx])
-                        if negative_idx is not None
-                        else (1.0 - positive_prob)
-                    )
-
-                    if positive_prob >= conf_threshold:
-                        pred_label = "positive"
-                        pred_conf = positive_prob
-                    else:
-                        pred_label = "negative"
-                        pred_conf = negative_prob
-
+                for item in preds:
+                    pred_label = item["predicted_class"]
                     counts[pred_label] += 1
 
-                    saved_name = f"{pred_label}_{pred_conf:.2f}_{crop_path.name}"
-                    if save_annotated:
-                        annotated_rgb = annotate_image(raw_rgb_img, pred_label, pred_conf)
-                        out_img_path = out_root / pred_label / saved_name
-                        save_image(out_img_path, annotated_rgb)
+                    if save_images:
+                        out_img_path = out_root / pred_label / item["saved_filename"]
+                        save_image(out_img_path, item["image"])
 
                     writer.writerow([
-                        crop_path.name,
-                        saved_name,
+                        item["original_filename"],
+                        item["saved_filename"],
                         pred_label,
-                        f"{pred_conf:.4f}",
-                        f"{positive_prob:.4f}",
-                        f"{negative_prob:.4f}",
+                        f"{item['confidence']:.4f}",
+                        f"{item['positive_prob']:.4f}",
+                        f"{item['negative_prob']:.4f}",
                     ])
-
                     pbar.update(1)
 
     elapsed = time.perf_counter() - t_start
@@ -341,8 +350,7 @@ def run_inference_and_export(
 
 
 # ==========================================
-# 5. MAIN RUNNER
-# Usage: python infer_classifier.py [--model <yolo11|yolov8|mobilenetv2|all>]
+# 6. MAIN RUNNER (DEBUG)
 # ==========================================
 if __name__ == "__main__":
     args = parse_args()
