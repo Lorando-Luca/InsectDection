@@ -9,3 +9,5 @@
 
 /DatesetPreparator/Processed_dataset
 *.pyc
+*.pyc
+/DatesetPreparator/runs

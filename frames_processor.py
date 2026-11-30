@@ -2,19 +2,17 @@ import cv2
 import os
 import shutil
 import time
-import csv
+from tqdm import tqdm
 from pipeline_core import process_frame
 
 # ==========================================
 # GLOBAL CONFIGURATION PARAMETERS
 # ==========================================
-RAW_FRAMES_DIR = "RawExtractedFrames"
-
 PROCESSED_FRAMES_DIR = "ProcessedFrames"
+INPUT_FRAMES_DIR = os.path.join(PROCESSED_FRAMES_DIR, "RawFrames_Output")
 OUTPUT_DIR = os.path.join(PROCESSED_FRAMES_DIR, "ProcessedFrame_Output")
 DISCARDED_DIR = os.path.join(PROCESSED_FRAMES_DIR, "DiscardedFrames_Output")
 CROPS_DIR = os.path.join(PROCESSED_FRAMES_DIR, "Crops_Output")
-STATS_FILE = os.path.join(PROCESSED_FRAMES_DIR, "processing_stats.csv")
 
 PIPELINE_NAME = "3-Frame Batch (no green after threshold)"
 
@@ -29,7 +27,7 @@ MIN_BOX_SIZE = 128
 # ==========================================
 
 
-def setup_folder(folder_path):
+def setup_folder(folder_path: str) -> None:
     """Checks if the folder exists, creates it, or wipes it clean."""
     if not os.path.exists(folder_path):
         os.makedirs(folder_path, exist_ok=True)
@@ -45,8 +43,8 @@ def setup_folder(folder_path):
                 print(f"Failed to delete {file_path}. Reason: {e}")
 
 
-def process_frames_only(raw_dir, out_dir, discard_dir, yolo_crops_dir) -> dict:
-    """Processes frames in batches of 3 and writes outputs without printing or logging stats."""
+def process_frames_only(input_dir: str, out_dir: str, discard_dir: str, yolo_crops_dir: str) -> dict:
+    """Processes frames in batches of 3 with a progress bar and writes outputs."""
     os.makedirs(PROCESSED_FRAMES_DIR, exist_ok=True)
     setup_folder(out_dir)
     setup_folder(discard_dir)
@@ -62,15 +60,16 @@ def process_frames_only(raw_dir, out_dir, discard_dir, yolo_crops_dir) -> dict:
         "discard_nocrops": 0,
     }
 
-    if not os.path.exists(raw_dir):
+    if not os.path.exists(input_dir):
+        print(f"[ERROR] Input directory not found: '{input_dir}'")
         return counts
 
-    frame_files = sorted([f for f in os.listdir(raw_dir) if f.lower().endswith(('.png', '.jpg', '.jpeg'))])
+    frame_files = sorted([f for f in os.listdir(input_dir) if f.lower().endswith(('.png', '.jpg', '.jpeg'))])
     counts["total_files"] = len(frame_files)
     if len(frame_files) < BATCH_SIZE:
         return counts
 
-    sample_frame = cv2.imread(os.path.join(raw_dir, frame_files[0]))
+    sample_frame = cv2.imread(os.path.join(input_dir, frame_files[0]))
     if sample_frame is None:
         return counts
     orig_shape = sample_frame.shape[:2]
@@ -78,10 +77,15 @@ def process_frames_only(raw_dir, out_dir, discard_dir, yolo_crops_dir) -> dict:
     usable_frames = (len(frame_files) // BATCH_SIZE) * BATCH_SIZE
     counts["usable_frames"] = usable_frames
 
-    for i in range(0, usable_frames, BATCH_SIZE):
-        frame_prev = cv2.imread(os.path.join(raw_dir, frame_files[i]))
-        frame_curr = cv2.imread(os.path.join(raw_dir, frame_files[i + 1]))
-        frame_next = cv2.imread(os.path.join(raw_dir, frame_files[i + 2]))
+    for i in tqdm(
+        range(0, usable_frames, BATCH_SIZE),
+        desc="Processing Batches",
+        unit="batch",
+        dynamic_ncols=True,
+    ):
+        frame_prev = cv2.imread(os.path.join(input_dir, frame_files[i]))
+        frame_curr = cv2.imread(os.path.join(input_dir, frame_files[i + 1]))
+        frame_next = cv2.imread(os.path.join(input_dir, frame_files[i + 2]))
 
         middle_frame_name = frame_files[i + 1]
         base_name, _ = os.path.splitext(middle_frame_name)
@@ -115,10 +119,10 @@ def process_frames_only(raw_dir, out_dir, discard_dir, yolo_crops_dir) -> dict:
     return counts
 
 
-def process_extracted_frames(raw_dir, out_dir, discard_dir, yolo_crops_dir) -> dict:
-    """Processes a folder of frames, calculates all statistics, prints the report, and logs CSV."""
+def process_extracted_frames(input_dir: str, out_dir: str, discard_dir: str, yolo_crops_dir: str) -> dict:
+    """Processes a folder of frames, calculates all statistics, and prints the report."""
     start_time = time.perf_counter()
-    counts = process_frames_only(raw_dir, out_dir, discard_dir, yolo_crops_dir)
+    counts = process_frames_only(input_dir, out_dir, discard_dir, yolo_crops_dir)
     total_processing_time = time.perf_counter() - start_time
 
     total_batches = counts["batches"]
@@ -135,10 +139,9 @@ def process_extracted_frames(raw_dir, out_dir, discard_dir, yolo_crops_dir) -> d
 ==========================================
 FRAME PROCESSING STATISTICS REPORT
 ==========================================
-Pipeline Name              : {PIPELINE_NAME}
 Total Batches (of 3)       : {total_batches}
 Middle Frames Saved        : {saved_count}
-Total YOLO Cluster Crops   : {total_cluster_crops}
+Total Cluster Crops   : {total_cluster_crops}
 ------------------------------------------
 DISCARD BREAKDOWN:
 - Discarded (None / Black Mask) : {discard_none_count}
@@ -152,23 +155,8 @@ Average Processing Speed   : {avg_fps:.2f} FPS
 """
     print(stats_report)
 
-    file_exists = os.path.isfile(STATS_FILE) and os.path.getsize(STATS_FILE) > 0
-    with open(STATS_FILE, mode="a", newline="") as f:
-        writer = csv.writer(f)
-        if not file_exists:
-            writer.writerow([
-                "Pipeline_Name", "Total_Batches", "Middle_Frames_Saved", "Total_YOLO_Cluster_Crops",
-                "Discarded_None_BlackMask", "Discarded_No_Crops",
-                "Total_Processing_Time_Sec", "Avg_Time_Per_Batch_Sec", "Avg_FPS"
-            ])
-        writer.writerow([
-            PIPELINE_NAME, total_batches, saved_count, total_cluster_crops,
-            discard_none_count, discard_no_crops_count,
-            f"{total_processing_time:.4f}", f"{avg_time:.4f}", f"{avg_fps:.2f}"
-        ])
-
     return {**counts, "time": total_processing_time, "fps": avg_fps}
 
 
 if __name__ == "__main__":
-    process_extracted_frames(RAW_FRAMES_DIR, OUTPUT_DIR, DISCARDED_DIR, CROPS_DIR)
+    process_extracted_frames(INPUT_FRAMES_DIR, OUTPUT_DIR, DISCARDED_DIR, CROPS_DIR)

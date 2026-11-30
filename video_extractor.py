@@ -1,5 +1,4 @@
 import argparse
-import csv
 import os
 import queue
 import shutil
@@ -29,20 +28,16 @@ CAMERA_INDEX = 0
 SIMULATE_VIDEO = True       # True (1) = simulate camera from VIDEO_PATH; False (0) = live webcam
 VIDEO_START_SEC = 0.0       # Optional start offset when simulating from a video file (0.0 = start)
 
-CAMERA_FPS = 15.0           # Target capture frame rate (frames per second)
+CAMERA_FPS = 20.0           # Exact target FPS pushed into frame_buffer (for both video & live camera)
 BATCH_SIZE = 3              # Number of frames accumulated before running processing
 MAX_BUFFER_SIZE = 30        # Max frames held in RAM buffer before dropping oldest
 FRAME_SHAPE = (1080, 1920)  # Default input frame resolution (height, width)
 
 # ==========================================
-# DIRECTORIES (1: Raw, 2: Processed, 3: Classified Crops)
+# DIRECTORIES & CLASSIFIER CONFIG
 # ==========================================
-OUTPUT_DIR = Path(__file__).resolve().parent / "ProcessedFrames"
-RAW_FRAMES_OUT_DIR = OUTPUT_DIR / "RawFrames_Output"
-PROCESSED_FRAMES_OUT_DIR = OUTPUT_DIR / "ProcessedFrame_Output"
-CLASSIFIED_CROPS_DIR = OUTPUT_DIR / "Classified_Crops_Output"
+BASE_OUTPUT_DIR = Path(__file__).resolve().parent / "ProcessedFrames"
 
-# --- CLASSIFIER CONFIG ---
 CLS_MODEL_NAME = "yolo11n_cls_main_combined"
 CLS_MODEL_DIR = Path(__file__).resolve().parent / "DatesetPreparator" / "runs" / "classify" / CLS_MODEL_NAME
 CLS_WEIGHTS_PATH = CLS_MODEL_DIR / "weights" / "best.pt"
@@ -65,6 +60,18 @@ def parse_args() -> argparse.Namespace:
         choices=[0, 1],
         default=1,
         help="1 = simulate camera using video file (default), 0 = use live camera",
+    )
+    parser.add_argument(
+        "--video",
+        type=str,
+        default=VIDEO_PATH,
+        help=f"Path to input video file when --simulate 1 (default: {VIDEO_PATH})",
+    )
+    parser.add_argument(
+        "--fps",
+        type=float,
+        default=CAMERA_FPS,
+        help=f"Target capture FPS into buffer (default: {CAMERA_FPS})",
     )
     parser.add_argument(
         "--height",
@@ -105,11 +112,25 @@ def setup_folder(folder_path: str | Path) -> None:
                 print(f"Failed to delete {item}. Reason: {e}")
 
 
+def should_keep_frame(raw_idx: int, source_fps: float, target_fps: float, last_bucket: int) -> tuple[bool, int]:
+    """
+    Fractional frame selector so any target_fps <= source_fps is sampled accurately
+    without rounding down to integer frame steps.
+    """
+    if target_fps <= 0 or target_fps >= source_fps:
+        return True, raw_idx
+    bucket = int((raw_idx * target_fps) / source_fps)
+    if bucket > last_bucket:
+        return True, bucket
+    return False, last_bucket
+
+
 def pre_extract_raw_frames(
     source: int | str,
     output_dir: Path,
     target_fps: float,
     start_sec: float,
+    video_name: str,
 ) -> int:
     """Fast pre-pass: saves all target raw frames to disk with a progress bar before starting inference."""
     cap = cv2.VideoCapture(source)
@@ -124,11 +145,12 @@ def pre_extract_raw_frames(
         cap.set(cv2.CAP_PROP_POS_MSEC, start_sec * 1000.0)
     actual_start_frame = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
 
-    frame_step = max(1, int(round(source_fps / target_fps))) if target_fps > 0 else 1
     remaining_raw = max(0, total_raw_frames - actual_start_frame)
-    expected_frames = (remaining_raw + frame_step - 1) // frame_step if remaining_raw > 0 else None
+    effective_fps = min(target_fps, source_fps) if target_fps > 0 else source_fps
+    expected_frames = int((remaining_raw * effective_fps) / source_fps) if remaining_raw > 0 else None
 
     raw_idx = 0
+    last_bucket = -1
     saved_count = 0
     t_start = time.perf_counter()
 
@@ -143,8 +165,9 @@ def pre_extract_raw_frames(
             if not ret:
                 break
 
-            if raw_idx % frame_step == 0:
-                cv2.imwrite(str(output_dir / f"frame_{saved_count:06d}.png"), frame)
+            keep, last_bucket = should_keep_frame(raw_idx, source_fps, target_fps, last_bucket)
+            if keep:
+                cv2.imwrite(str(output_dir / f"{video_name}_frame_{saved_count:06d}.png"), frame)
                 saved_count += 1
                 pbar.update(1)
 
@@ -165,8 +188,9 @@ def camera_capture_worker(
     stop_event: threading.Event,
 ) -> None:
     """
-    Captures frames at target_fps and pushes them into frame_buffer.
-    When simulate_video=True, paces video reading in real time so it behaves like a live camera.
+    Captures frames at the exact constant target_fps and pushes them into frame_buffer.
+    Uses fractional sampling on video files so non-divisor FPS values (e.g. 20 FPS on a 30 FPS video)
+    are maintained accurately.
     """
     cap = cv2.VideoCapture(source)
     if not cap.isOpened():
@@ -175,6 +199,7 @@ def camera_capture_worker(
         return
 
     source_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    effective_fps = target_fps if target_fps > 0 else source_fps
 
     if simulate_video:
         total_raw_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -182,33 +207,36 @@ def camera_capture_worker(
         if start_sec > 0.0:
             cap.set(cv2.CAP_PROP_POS_MSEC, start_sec * 1000.0)
 
-        frame_step = max(1, int(round(source_fps / target_fps))) if target_fps > 0 else 1
-        effective_fps = source_fps / frame_step
+        if target_fps > source_fps:
+            print(
+                f"[SIMULATOR WARNING] Requested {target_fps} FPS exceeds video native {source_fps:.1f} FPS; "
+                f"capping at {source_fps:.1f} FPS."
+            )
+            effective_fps = source_fps
 
         remaining_raw_frames = max(0, total_raw_frames - start_raw_frame)
-        expected_target_frames = (remaining_raw_frames + frame_step - 1) // frame_step
+        expected_target_frames = int((remaining_raw_frames * effective_fps) / source_fps)
         expected_batches = expected_target_frames // BATCH_SIZE
 
         print(
             f"[SIMULATOR] Opened '{source}' (native {source_fps:.1f} FPS) | "
-            f"Target FPS: {target_fps} | Effective FPS: {effective_fps:.1f} (step={frame_step})"
+            f"Constant Buffer FPS: {effective_fps:.2f} FPS (fractional sampling)"
         )
         print(
             f"[SIMULATOR] Total frames to process: {expected_target_frames} "
             f"({expected_batches} batches of {BATCH_SIZE} from {start_sec}s to end)"
         )
     else:
-        cap.set(cv2.CAP_PROP_FPS, target_fps)
-        frame_step = 1
-        effective_fps = target_fps if target_fps > 0 else source_fps
+        cap.set(cv2.CAP_PROP_FPS, effective_fps)
         print(
-            f"[CAMERA] Opened webcam {source} | Requested FPS: {target_fps} | "
+            f"[CAMERA] Opened webcam {source} | Constant Buffer FPS: {effective_fps:.2f} FPS | "
             f"Driver reported FPS: {cap.get(cv2.CAP_PROP_FPS):.1f}"
         )
 
     frame_interval = 1.0 / effective_fps if effective_fps > 0 else 0.0
     next_capture_time = time.perf_counter()
     raw_idx = 0
+    last_bucket = -1
     captured_id = 0
 
     while not stop_event.is_set():
@@ -219,21 +247,26 @@ def camera_capture_worker(
             break
 
         if simulate_video:
-            if raw_idx % frame_step != 0:
-                raw_idx += 1
-                continue
+            keep, last_bucket = should_keep_frame(raw_idx, source_fps, effective_fps, last_bucket)
             raw_idx += 1
+            if not keep:
+                continue
 
             now = time.perf_counter()
             sleep_time = next_capture_time - now
             if sleep_time > 0:
                 time.sleep(sleep_time)
-            next_capture_time = max(next_capture_time + frame_interval, time.perf_counter())
+            next_capture_time += frame_interval
+            # Prevent burst catch-up if system stalled significantly behind real time
+            if next_capture_time < time.perf_counter() - frame_interval:
+                next_capture_time = time.perf_counter()
         else:
             now = time.perf_counter()
             if now < next_capture_time:
                 continue
-            next_capture_time = max(next_capture_time + frame_interval, now)
+            next_capture_time += frame_interval
+            if next_capture_time < now - frame_interval:
+                next_capture_time = now
 
         # Drop oldest frame if consumer falls behind, mimicking a real-time camera buffer
         if frame_buffer.full():
@@ -252,37 +285,47 @@ def camera_capture_worker(
 
 def run_camera_pipeline(
     simulate_video: bool = SIMULATE_VIDEO,
+    video_path: str = VIDEO_PATH,
+    target_fps: float = CAMERA_FPS,
     frame_shape: tuple[int, int] = FRAME_SHAPE,
     save_raw: bool = False,
 ) -> None:
-    source: int | str = VIDEO_PATH if simulate_video else CAMERA_INDEX
+    source: int | str = video_path if simulate_video else CAMERA_INDEX
+    video_name = Path(video_path).stem if simulate_video else f"camera_{CAMERA_INDEX}"
+
+    # Per-video output directories
+    output_dir = BASE_OUTPUT_DIR / video_name
+    raw_frames_out_dir = output_dir / "RawFrames_Output"
+    processed_frames_out_dir = output_dir / "ProcessedFrame_Output"
+    crops_out_dir = output_dir / "Crops_Output"
+    classified_crops_dir = output_dir / "Classified_Crops_Output"
+    final_cls_dir = classified_crops_dir / CLS_MODEL_NAME
+
     frame_buffer: queue.Queue = queue.Queue(maxsize=MAX_BUFFER_SIZE)
     crop_buffer: list[tuple[str, np.ndarray]] = []
     stop_event = threading.Event()
 
-    final_cls_dir = CLASSIFIED_CROPS_DIR / CLS_MODEL_NAME
-    final_csv_path = final_cls_dir / "predictions.csv"
-
     # Reset output directories before starting
-    setup_folder(OUTPUT_DIR)
+    setup_folder(output_dir)
     if save_raw:
-        setup_folder(RAW_FRAMES_OUT_DIR)
-    setup_folder(PROCESSED_FRAMES_OUT_DIR)
+        setup_folder(raw_frames_out_dir)
+    setup_folder(processed_frames_out_dir)
+    setup_folder(crops_out_dir)
     setup_folder(final_cls_dir)
 
     # Step 1 (Optional): Save all raw frames upfront so inference loop is never slowed by raw disk writes
     if save_raw and simulate_video:
-        pre_extract_raw_frames(source, RAW_FRAMES_OUT_DIR, CAMERA_FPS, VIDEO_START_SEC)
+        pre_extract_raw_frames(source, raw_frames_out_dir, target_fps, VIDEO_START_SEC, video_name)
 
     # Load classification model ONCE before starting the buffered inference stream
     classifier_ctx = load_classifier(CLS_WEIGHTS_PATH)
 
-    # Start background thread to push camera/video frames at CAMERA_FPS
+    # Start background thread to push camera/video frames at constant target_fps
     capture_thread = threading.Thread(
         target=camera_capture_worker,
         args=(
             source,
-            CAMERA_FPS,
+            target_fps,
             simulate_video,
             VIDEO_START_SEC,
             frame_buffer,
@@ -293,8 +336,9 @@ def run_camera_pipeline(
     capture_thread.start()
 
     print(
-        f"[PIPELINE] Running in batches of {BATCH_SIZE} frames | "
-        f"Simulate: {simulate_video} | Frame shape: {frame_shape} | Pre-saved raw: {save_raw}\n"
+        f"[PIPELINE] Video: '{video_name}' | Target FPS: {target_fps} | "
+        f"Batch size: {BATCH_SIZE} | Simulate: {simulate_video} | "
+        f"Frame shape: {frame_shape} | Pre-saved raw: {save_raw}\n"
     )
     batch_num = 0
     total_pos = 0
@@ -304,96 +348,77 @@ def run_camera_pipeline(
     t_stream_start = time.perf_counter()
 
     try:
-        with open(final_csv_path, mode="w", newline="", encoding="utf-8") as csv_file:
-            csv_writer = csv.writer(csv_file)
-            csv_writer.writerow([
-                "original_filename",
-                "saved_filename",
-                "predicted_class",
-                "confidence",
-                "positive_prob",
-                "negative_prob",
-            ])
+        # Process batches while stream is active or enough buffered frames remain
+        while not stop_event.is_set() or frame_buffer.qsize() >= BATCH_SIZE:
+            batch_items = []
+            while len(batch_items) < BATCH_SIZE:
+                try:
+                    item = frame_buffer.get(timeout=0.5)
+                    batch_items.append(item)
+                except queue.Empty:
+                    if stop_event.is_set():
+                        break
 
-            # Process batches while stream is active or enough buffered frames remain
-            while not stop_event.is_set() or frame_buffer.qsize() >= BATCH_SIZE:
-                batch_items = []
-                while len(batch_items) < BATCH_SIZE:
-                    try:
-                        item = frame_buffer.get(timeout=0.5)
-                        batch_items.append(item)
-                    except queue.Empty:
-                        if stop_event.is_set():
-                            break
+            if len(batch_items) < BATCH_SIZE:
+                break
 
-                if len(batch_items) < BATCH_SIZE:
-                    break
+            batch_num += 1
 
-                batch_num += 1
+            # 1. Process the 3 buffered frames in memory
+            (_, frame_prev), (curr_id, frame_curr), (_, frame_next) = batch_items
+            base_name = f"{video_name}_frame_{curr_id:06d}"
 
-                # 1. Process the 3 buffered frames in memory
-                (_, frame_prev), (curr_id, frame_curr), (_, frame_next) = batch_items
-                base_name = f"frame_{curr_id:06d}"
+            t_proc = time.perf_counter()
+            result_frame, crops = process_frame(
+                frame_prev, frame_curr, frame_next,
+                orig_shape=frame_shape,
+                blur_size=DEFAULT_BLUR_SIZE,
+                downscale_ratio=DEFAULT_DOWNSCALE_RATIO,
+                threshold=DEFAULT_THRESHOLD,
+                min_cluster_area=MIN_CLUSTER_AREA,
+                merge_dist=MERGE_DIST,
+                min_box_size=MIN_BOX_SIZE,
+            )
+            total_proc_time += time.perf_counter() - t_proc
 
-                t_proc = time.perf_counter()
-                result_frame, crops = process_frame(
-                    frame_prev, frame_curr, frame_next,
-                    orig_shape=frame_shape,
-                    blur_size=DEFAULT_BLUR_SIZE,
-                    downscale_ratio=DEFAULT_DOWNSCALE_RATIO,
-                    threshold=DEFAULT_THRESHOLD,
-                    min_cluster_area=MIN_CLUSTER_AREA,
-                    merge_dist=MERGE_DIST,
-                    min_box_size=MIN_BOX_SIZE,
-                )
-                total_proc_time += time.perf_counter() - t_proc
+            # Skip batch if nothing detected
+            if result_frame is None or len(crops) == 0:
+                continue
 
-                # Skip batch if nothing detected
-                if result_frame is None or len(crops) == 0:
-                    continue
+            # Save processed frame, save pre-inference crops, and push crops into memory buffer
+            cv2.imwrite(str(processed_frames_out_dir / f"processed_{base_name}.png"), result_frame)
+            for c_idx, crop in enumerate(crops):
+                crop_filename = f"{base_name}_crop_{c_idx}.png"
+                save_image(crops_out_dir / crop_filename, crop)
+                crop_buffer.append((crop_filename, crop))
 
-                # Save processed frame and push crops into memory buffer
-                cv2.imwrite(str(PROCESSED_FRAMES_OUT_DIR / f"processed_{base_name}.png"), result_frame)
-                for c_idx, crop in enumerate(crops):
-                    crop_filename = f"{base_name}_crop_{c_idx}.png"
-                    crop_buffer.append((crop_filename, crop))
+            # 2. Classify crops in buffer and save classified output
+            crop_buf_size = len(crop_buffer)
+            t_cls = time.perf_counter()
+            predictions = classify_crop_buffer(classifier_ctx, crop_buffer)
+            total_cls_time += time.perf_counter() - t_cls
+            crop_buffer.clear()
 
-                # 2. Classify crops in buffer and save classified output
-                crop_buf_size = len(crop_buffer)
-                t_cls = time.perf_counter()
-                predictions = classify_crop_buffer(classifier_ctx, crop_buffer)
-                total_cls_time += time.perf_counter() - t_cls
-                crop_buffer.clear()
+            batch_pos = 0
+            batch_neg = 0
+            for pred in predictions:
+                label = pred["predicted_class"]
+                if label == "positive":
+                    batch_pos += 1
+                else:
+                    batch_neg += 1
 
-                batch_pos = 0
-                batch_neg = 0
-                for pred in predictions:
-                    label = pred["predicted_class"]
-                    if label == "positive":
-                        batch_pos += 1
-                    else:
-                        batch_neg += 1
+                out_img_path = final_cls_dir / label / pred["saved_filename"]
+                save_image(out_img_path, pred["image"])
 
-                    out_img_path = final_cls_dir / label / pred["saved_filename"]
-                    save_image(out_img_path, pred["image"])
+            total_pos += batch_pos
+            total_neg += batch_neg
 
-                    csv_writer.writerow([
-                        pred["original_filename"],
-                        pred["saved_filename"],
-                        label,
-                        f"{pred['confidence']:.4f}",
-                        f"{pred['positive_prob']:.4f}",
-                        f"{pred['negative_prob']:.4f}",
-                    ])
-
-                total_pos += batch_pos
-                total_neg += batch_neg
-
-                print(
-                    f"[Batch #{batch_num:03d} | Frames {[idx for idx, _ in batch_items]}] "
-                    f"FrameBuf: {frame_buffer.qsize()}/{MAX_BUFFER_SIZE} | "
-                    f"CropBuf: {crop_buf_size} (+{batch_pos} / -{batch_neg})"
-                )
+            print(
+                f"[Batch #{batch_num:03d} | Frames {[idx for idx, _ in batch_items]}] "
+                f"FrameBuf: {frame_buffer.qsize()}/{MAX_BUFFER_SIZE} | "
+                f"CropBuf: {crop_buf_size} (+{batch_pos} / -{batch_neg})"
+            )
 
     except KeyboardInterrupt:
         print("\n[PIPELINE] Stopping camera pipeline...")
@@ -405,24 +430,27 @@ def run_camera_pipeline(
         total_infer_time = total_proc_time + total_cls_time
         processed_frames = batch_num * BATCH_SIZE
         infer_fps = (processed_frames / total_infer_time) if total_infer_time > 0 else 0.0
+        actual_stream_fps = (processed_frames / total_wall_time) if total_wall_time > 0 else 0.0
 
         print(
-            f"\n[PIPELINE] Done. Processed: {processed_frames} frames ({batch_num} batches) | "
+            f"\n[PIPELINE] Done ({video_name}). Processed: {processed_frames} frames ({batch_num} batches) | "
             f"Crops: {total_pos + total_neg} (+{total_pos} positive / -{total_neg} negative)\n"
             f"[TIMING]   Total Inference Time: {total_infer_time:.2f}s ({infer_fps:.1f} FPS) "
             f"[FrameProc: {total_proc_time:.2f}s | Cls: {total_cls_time:.2f}s] | "
-            f"Wall Time: {total_wall_time:.2f}s -> '{OUTPUT_DIR}'"
+            f"Total Run Time: {total_wall_time:.2f}s (~{actual_stream_fps:.2f} FPS) -> '{output_dir}'"
         )
 
 
 # ==========================================
 # MAIN RUNNER
-# Usage: python video_extractor.py [--simulate 1] [--height 1080] [--width 1920] [--save-raw false]
+# Usage: python video_extractor.py [--simulate 1] [--video InputVideo\Basic1.AVI] [--fps 15.0] [--height 1080] [--width 1920] [--save-raw false]
 # ==========================================
 if __name__ == "__main__":
     args = parse_args()
     run_camera_pipeline(
         simulate_video=bool(args.simulate),
+        video_path=args.video,
+        target_fps=args.fps,
         frame_shape=(args.height, args.width),
         save_raw=args.save_raw,
     )

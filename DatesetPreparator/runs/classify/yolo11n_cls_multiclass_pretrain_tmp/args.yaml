@@ -1,18 +1,18 @@
 task: classify
 mode: train
 model: yolo11n-cls.yaml
-data: C:\Users\lucal\Documents\InsectDection\DatesetPreparator\Processed_dataset\inat_pretrain_cls_multiclass
+data: c:\Users\lucal\OneDrive\Documents\Insect Dection Thesis\Code\InsectDection\DatesetPreparator\Processed_dataset\inat_pretrain_cls_multiclass
 epochs: 2
 time: null
 patience: 100
 batch: 64
-imgsz: 48
+imgsz: 96
 save: true
 save_period: -1
 cache: false
 device: ""
 workers: 4
-project: C:\Users\lucal\Documents\InsectDection\DatesetPreparator\runs\classify
+project: C:\Users\lucal\OneDrive\Documents\Insect Dection Thesis\Code\InsectDection\DatesetPreparator\runs\classify
 name: yolo11n_cls_multiclass_pretrain_tmp
 exist_ok: true
 pretrained: true
@@ -112,4 +112,4 @@ auto_augment: randaugment
 erasing: 0.4
 cfg: null
 tracker: tracktrack.yaml
-save_dir: C:\Users\lucal\Documents\InsectDection\DatesetPreparator\runs\classify\yolo11n_cls_multiclass_pretrain_tmp
+save_dir: C:\Users\lucal\OneDrive\Documents\Insect Dection Thesis\Code\InsectDection\DatesetPreparator\runs\classify\yolo11n_cls_multiclass_pretrain_tmp

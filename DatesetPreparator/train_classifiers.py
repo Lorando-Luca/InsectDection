@@ -35,10 +35,10 @@ COMBINED_BINARY_DIR = PROCESSED_BASE_DIR / "combined_cls_binary"
 
 # --- Default Hyperparameters ---
 YOLO11_MODEL_CONFIG = "yolo11n-cls.yaml"
-YOLOV8_MODEL_CONFIG = "yolov8n-cls.yaml"
-DEFAULT_PRETRAIN_EPOCHS = 3
-DEFAULT_BINARY_PRETRAIN_EPOCHS = 3
-DEFAULT_MAIN_TRAIN_EPOCHS = 3
+#YOLOV8_MODEL_CONFIG = "yolov8n-cls.yaml"
+DEFAULT_PRETRAIN_EPOCHS = 2
+DEFAULT_BINARY_PRETRAIN_EPOCHS = 2
+DEFAULT_MAIN_TRAIN_EPOCHS = 2
 DEFAULT_IMG_SIZE = 96
 DEFAULT_BATCH_SIZE = 64
 
@@ -567,13 +567,13 @@ if __name__ == "__main__":
             display_name="YOLO11-CLS",
         )
 
-    if args.model in ("yolov8", "yolo", "all"):
-        saved_weights["YOLOv8-cls"] = run_yolo_pipeline(
-            args=args,
-            model_config=YOLOV8_MODEL_CONFIG,
-            model_prefix="yolov8n_cls",
-            display_name="YOLOV8-CLS",
-        )
+    #if args.model in ("yolov8", "yolo", "all"):
+    #    saved_weights["YOLOv8-cls"] = run_yolo_pipeline(
+    #        args=args,
+    #        model_config=YOLOV8_MODEL_CONFIG,
+    #        model_prefix="yolov8n_cls",
+    #        display_name="YOLOV8-CLS",
+    #    )
 
     if args.model in ("mobilenetv2", "all"):
         saved_weights["MobileNetV2"] = run_mobilenetv2_pipeline(args)
