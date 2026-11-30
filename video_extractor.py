@@ -446,6 +446,7 @@ def run_camera_pipeline(
 # Usage: python video_extractor.py [--simulate 1] [--video InputVideo\Basic1.AVI] [--fps 15.0] [--height 1080] [--width 1920] [--save-raw false]
 # ==========================================
 if __name__ == "__main__":
+    print("\n[INFO] Starting camera pipeline...")
     args = parse_args()
     run_camera_pipeline(
         simulate_video=bool(args.simulate),
