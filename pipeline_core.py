@@ -27,7 +27,7 @@ DEFAULT_DILATE_SIZE = 20
 MIN_CLUSTER_AREA = 250
 MERGE_DIST = 150
 MIN_BOX_SIZE = 128
-CROP_SIZE = 128
+CROP_SIZE = 96
 MAX_MASK_COVERAGE_PCT = HIGH_COVERAGE_PCT
 
 # ==========================================
@@ -228,6 +228,14 @@ def save_pipeline_report(
     return csv_path
 
 
+def op_erosion_dilation(binary_mask, kernel_size=10):
+    """Performs erosion + dilation in a single OpenCV C++ call (requires equal sizes)."""
+    if kernel_size >= 1:
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+        return cv2.morphologyEx(binary_mask, cv2.MORPH_OPEN, kernel)
+    return binary_mask
+
+
 # ==========================================
 # PRODUCTION INFERENCE FUNCTION
 # ==========================================
@@ -424,11 +432,14 @@ def run_pipeline_test(
             _, mask = cv2.threshold(likelihood, active_threshold, 255, cv2.THRESH_BINARY)
 
         thresh_mask_copy = mask.copy()
-
         # 3. Erosion & Dilation
         mask = op_erosion(mask, erode_size=erode_size)
         eroded_mask_copy = mask.copy()
         mask = op_dilation(mask, dilate_size=dilate_size)
+
+        #Erison and Dilation simultanoesly
+        #mask = op_erosion_dilation(mask, kernel_size=5)
+        #eroded_mask_copy = mask.copy()
 
         # 4. Cluster blobs and draw bounding boxes
         mask, debug_mask, bboxes = op_cluster_and_box_mask(

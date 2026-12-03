@@ -8,7 +8,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from tqdm import tqdm
 from frames_processor import (
     DEFAULT_BLUR_SIZE,
     DEFAULT_DOWNSCALE_RATIO,
@@ -91,7 +90,7 @@ def parse_args() -> argparse.Namespace:
         nargs="?",
         const=True,
         default=False,
-        help="Save raw captured frames to disk before inference: true/false (default: False)",
+        help="Save raw captured frames in camera thread before buffering: true/false (default: False)",
     )
     return parser.parse_args()
 
@@ -125,60 +124,6 @@ def should_keep_frame(raw_idx: int, source_fps: float, target_fps: float, last_b
     return False, last_bucket
 
 
-def pre_extract_raw_frames(
-    source: int | str,
-    output_dir: Path,
-    target_fps: float,
-    start_sec: float,
-    video_name: str,
-) -> int:
-    """Fast pre-pass: saves all target raw frames to disk with a progress bar before starting inference."""
-    cap = cv2.VideoCapture(source)
-    if not cap.isOpened():
-        print(f"[ERROR] Could not open video source for raw extraction: {source}")
-        return 0
-
-    source_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    total_raw_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-
-    if start_sec > 0.0:
-        cap.set(cv2.CAP_PROP_POS_MSEC, start_sec * 1000.0)
-    actual_start_frame = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
-
-    remaining_raw = max(0, total_raw_frames - actual_start_frame)
-    effective_fps = min(target_fps, source_fps) if target_fps > 0 else source_fps
-    expected_frames = int((remaining_raw * effective_fps) / source_fps) if remaining_raw > 0 else None
-
-    raw_idx = 0
-    last_bucket = -1
-    saved_count = 0
-    t_start = time.perf_counter()
-
-    with tqdm(
-        total=expected_frames,
-        desc="Saving Raw Frames",
-        unit="frame",
-        dynamic_ncols=True,
-    ) as pbar:
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
-
-            keep, last_bucket = should_keep_frame(raw_idx, source_fps, target_fps, last_bucket)
-            if keep:
-                cv2.imwrite(str(output_dir / f"{video_name}_frame_{saved_count:06d}.png"), frame)
-                saved_count += 1
-                pbar.update(1)
-
-            raw_idx += 1
-
-    cap.release()
-    elapsed = time.perf_counter() - t_start
-    print(f"[RAW EXTRACT] Saved {saved_count} raw frames to '{output_dir}' in {elapsed:.2f}s.\n")
-    return saved_count
-
-
 def camera_capture_worker(
     source: int | str,
     target_fps: float,
@@ -186,11 +131,12 @@ def camera_capture_worker(
     start_sec: float,
     frame_buffer: queue.Queue,
     stop_event: threading.Event,
+    raw_output_dir: Path | None = None,
+    video_name: str = "stream",
 ) -> None:
     """
-    Captures frames at the exact constant target_fps and pushes them into frame_buffer.
-    Uses fractional sampling on video files so non-divisor FPS values (e.g. 20 FPS on a 30 FPS video)
-    are maintained accurately.
+    Captures frames at constant target_fps, optionally saves the full raw frame directly
+    to disk, and pushes (captured_id, frame) into frame_buffer.
     """
     cap = cv2.VideoCapture(source)
     if not cap.isOpened():
@@ -257,7 +203,6 @@ def camera_capture_worker(
             if sleep_time > 0:
                 time.sleep(sleep_time)
             next_capture_time += frame_interval
-            # Prevent burst catch-up if system stalled significantly behind real time
             if next_capture_time < time.perf_counter() - frame_interval:
                 next_capture_time = time.perf_counter()
         else:
@@ -267,6 +212,10 @@ def camera_capture_worker(
             next_capture_time += frame_interval
             if next_capture_time < now - frame_interval:
                 next_capture_time = now
+
+        # Save full raw frame directly in the camera thread before pushing to buffer
+        if raw_output_dir is not None:
+            cv2.imwrite(str(raw_output_dir / f"{video_name}_frame_{captured_id:06d}.png"), frame)
 
         # Drop oldest frame if consumer falls behind, mimicking a real-time camera buffer
         if frame_buffer.full():
@@ -280,7 +229,7 @@ def camera_capture_worker(
         captured_id += 1
 
     cap.release()
-    print("[CAMERA] Capture thread stopped.")
+    print(f"[CAMERA] Capture thread stopped. Captured {captured_id} frames.")
 
 
 def run_camera_pipeline(
@@ -313,14 +262,10 @@ def run_camera_pipeline(
     setup_folder(crops_out_dir)
     setup_folder(final_cls_dir)
 
-    # Step 1 (Optional): Save all raw frames upfront so inference loop is never slowed by raw disk writes
-    if save_raw and simulate_video:
-        pre_extract_raw_frames(source, raw_frames_out_dir, target_fps, VIDEO_START_SEC, video_name)
-
     # Load classification model ONCE before starting the buffered inference stream
     classifier_ctx = load_classifier(CLS_WEIGHTS_PATH)
 
-    # Start background thread to push camera/video frames at constant target_fps
+    # Start background thread to capture, optionally save raw frame, and push into buffer
     capture_thread = threading.Thread(
         target=camera_capture_worker,
         args=(
@@ -330,6 +275,8 @@ def run_camera_pipeline(
             VIDEO_START_SEC,
             frame_buffer,
             stop_event,
+            raw_frames_out_dir if save_raw else None,
+            video_name,
         ),
         daemon=True,
     )
@@ -338,7 +285,7 @@ def run_camera_pipeline(
     print(
         f"[PIPELINE] Video: '{video_name}' | Target FPS: {target_fps} | "
         f"Batch size: {BATCH_SIZE} | Simulate: {simulate_video} | "
-        f"Frame shape: {frame_shape} | Pre-saved raw: {save_raw}\n"
+        f"Frame shape: {frame_shape} | Camera-thread save raw: {save_raw}\n"
     )
     batch_num = 0
     total_pos = 0
@@ -443,7 +390,7 @@ def run_camera_pipeline(
 
 # ==========================================
 # MAIN RUNNER
-# Usage: python video_extractor.py [--simulate 1] [--video InputVideo\Basic1.AVI] [--fps 15.0] [--height 1080] [--width 1920] [--save-raw false]
+# Usage: python video_extractor.py [--simulate 1] [--video InputVideo\Basic1.AVI] [--fps 15.0] [--height 1080] [--width 1920] [--save-raw true]
 # ==========================================
 if __name__ == "__main__":
     print("\n[INFO] Starting camera pipeline...")

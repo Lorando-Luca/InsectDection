@@ -883,36 +883,36 @@ if __name__ == "__main__":
     multiclass_pretrain_out = PROCESSED_BASE_DIR / "inat_pretrain_cls_multiclass"
     binary_pretrain_out = PROCESSED_BASE_DIR / "inat_pretrain_cls_binary"
 
-    prepare_cls_datasets(
-        src_dir=raw_cls_dir,
-        binary_dst_dir=binary_pretrain_out,
-        multiclass_dst_dir=multiclass_pretrain_out,
-        max_per_class=10,
-        val_ratio=0.1,
-        test_ratio=0.0,
-        positive_keyword="_Insecta_",
-        positive_label="positive",
-        negative_label="negative",
-        grayscale=True,
-        center_crop=True,
-    )
-
-    # 1B. Full dataset: all images from iNatmini (e.g., 20% val, 80% train) -> saves ONLY binary
-    binary_out = PROCESSED_BASE_DIR / "inat_cls_binary"
-
-    prepare_cls_datasets(
-        src_dir=raw_cls_dir,
-        binary_dst_dir=binary_out,
-        multiclass_dst_dir=None,
-        max_per_class=None,
-        val_ratio=0.2,
-        test_ratio=0.0,
-        positive_keyword="_Insecta_",
-        positive_label="positive",
-        negative_label="negative",
-        grayscale=True,
-        center_crop=True,
-    )
+    #prepare_cls_datasets(
+    #    src_dir=raw_cls_dir,
+    #    binary_dst_dir=binary_pretrain_out,
+    #    multiclass_dst_dir=multiclass_pretrain_out,
+    #    max_per_class=10,
+    #    val_ratio=0.1,
+    #    test_ratio=0.0,
+    #    positive_keyword="_Insecta_",
+    #    positive_label="positive",
+    #    negative_label="negative",
+    #    grayscale=True,
+    #    center_crop=True,
+    #)
+#
+    ## 1B. Full dataset: all images from iNatmini (e.g., 20% val, 80% train) -> saves ONLY binary
+    #binary_out = PROCESSED_BASE_DIR / "inat_cls_binary"
+#
+    #prepare_cls_datasets(
+    #    src_dir=raw_cls_dir,
+    #    binary_dst_dir=binary_out,
+    #    multiclass_dst_dir=None,
+    #    max_per_class=None,
+    #    val_ratio=0.2,
+    #    test_ratio=0.0,
+    #    positive_keyword="_Insecta_",
+    #    positive_label="positive",
+    #    negative_label="negative",
+    #    grayscale=True,
+    #    center_crop=True,
+    #)
 
     # --- 2. AMI Traps & EcoStack -> Binary Classification (Grayscale + Grid Tiling, NO Boxes) ---
     # Preview folder (<dst>/preview_box_color): `preview_count` images in Color, Uncropped, WITH boxes
@@ -920,15 +920,15 @@ if __name__ == "__main__":
     ecostack_binary_out = PROCESSED_BASE_DIR / "ecostack_cls_binary"
 
     trap_cls_datasets = [
-        {
-            "src": Path(r"C:\Users\lucal\OneDrive\Documents\Insect Dection Thesis\DataSet\AMI traps"),
-            "dst": ami_binary_out,
-            "prefix": "ami",
-            "tile_n": (2, 3),
-            "val_ratio": 0.2,
-            "test_ratio": 0.0,
-            "preview_count": 10,
-        },
+        #{
+        #    "src": Path(r"C:\Users\lucal\OneDrive\Documents\Insect Dection Thesis\DataSet\AMI traps"),
+        #    "dst": ami_binary_out,
+        #    "prefix": "ami",
+        #    "tile_n": (2, 3),
+        #    "val_ratio": 0.2,
+        #    "test_ratio": 0.0,
+        #    "preview_count": 10,
+        #},
         {
             "src": Path(r"C:\Users\lucal\OneDrive\Documents\Insect Dection Thesis\DataSet\EcoStack"),
             "dst": ecostack_binary_out,
@@ -958,12 +958,12 @@ if __name__ == "__main__":
         )
 
     # --- 3. Combine AMI Traps + EcoStack + full iNatmini into one binary dataset ---
-    combined_binary_out = PROCESSED_BASE_DIR / "combined_cls_binary"
-    build_combined_cls_dataset(
-        dataset_dirs={
-            "ami": ami_binary_out,
-            "ecostack": ecostack_binary_out,
-            "inat": binary_out,
-        },
-        output_dir=combined_binary_out,
-    )
+    #combined_binary_out = PROCESSED_BASE_DIR / "combined_cls_binary"
+    #build_combined_cls_dataset(
+    #    dataset_dirs={
+    #        "ami": ami_binary_out,
+    #        "ecostack": ecostack_binary_out,
+    #        "inat": binary_out,
+    #    },
+    #    output_dir=combined_binary_out,
+    #)
