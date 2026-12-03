@@ -33,12 +33,17 @@ MULTICLASS_PRETRAIN_DIR = PROCESSED_BASE_DIR / "inat_pretrain_cls_multiclass"
 BINARY_PRETRAIN_DIR = PROCESSED_BASE_DIR / "inat_pretrain_cls_binary"
 COMBINED_BINARY_DIR = PROCESSED_BASE_DIR / "combined_cls_binary"
 
+# --- Default Pretrained Checkpoints (Used ONLY in --main-only mode) ---
+DEFAULT_MOBILENETV2_PRETRAIN_PATH = Path(
+    r"C:\Users\lucal\OneDrive\Documents\Insect Dection Thesis\Code\InsectDection\DatesetPreparator\runs\classify\mobilenetv2_cls_binary_pretrain\weights\best.pt"
+)
+
 # --- Default Hyperparameters ---
 YOLO11_MODEL_CONFIG = "yolo11n-cls.yaml"
-#YOLOV8_MODEL_CONFIG = "yolov8n-cls.yaml"
-DEFAULT_PRETRAIN_EPOCHS = 2
-DEFAULT_BINARY_PRETRAIN_EPOCHS = 2
-DEFAULT_MAIN_TRAIN_EPOCHS = 2
+# YOLOV8_MODEL_CONFIG = "yolov8n-cls.yaml"
+DEFAULT_PRETRAIN_EPOCHS = 50
+DEFAULT_BINARY_PRETRAIN_EPOCHS = 100
+DEFAULT_MAIN_TRAIN_EPOCHS = 100
 DEFAULT_IMG_SIZE = 96
 DEFAULT_BATCH_SIZE = 64
 
@@ -54,8 +59,13 @@ def parse_args() -> argparse.Namespace:
         "--model",
         type=str,
         choices=["yolo11", "yolov8", "yolo", "mobilenetv2", "all"],
-        default="all",
-        help="Model architecture(s) to train: 'yolo11', 'yolov8', 'yolo' (both YOLOs), 'mobilenetv2', or 'all' (default: all)",
+        default="mobilenetv2",
+        help="Model architecture(s) to train: 'yolo11', 'yolov8', 'yolo' (both YOLOs), 'mobilenetv2', or 'all' (default: mobilenetv2)",
+    )
+    parser.add_argument(
+        "--full-pipeline",
+        action="store_true",
+        help="Run all 3 training stages (Stages 1, 2, and 3) instead of defaulting to Stage 3 main-only training.",
     )
     parser.add_argument(
         "--pretrain-epochs",
@@ -92,8 +102,9 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Initialize MobileNetV2 Stage 1 with ImageNet weights instead of training from scratch.",
     )
-    return parser.parse_args()
-
+    args = parser.parse_args()
+    args.main_only = not args.full_pipeline
+    return args
 
 # ==========================================
 # 3. SHARED UTILITIES
@@ -155,16 +166,14 @@ def train_yolo_classifier(
 ) -> Path:
     """
     Trains an Ultralytics YOLO classification model (YOLO11 or YOLOv8) with flip augmentations.
-    When `model_source` is a checkpoint with a different number of classes, Ultralytics
-    automatically replaces the classification head while keeping backbone weights.
     """
     PROJECT_WEIGHTS_DIR.mkdir(parents=True, exist_ok=True)
     model = YOLO(str(model_source))
     project_dir = PROJECT_RUNS_DIR / "classify"
 
     print(
-        f"\n--- STARTING YOLO TRAINING ({run_name} | epochs={epochs} | imgsz={imgsz} "
-        f"| dropout={dropout} | freeze={freeze}) ---"
+        f"\n--- STARTING YOLO TRAINING ({run_name} | source={model_source} | epochs={epochs} "
+        f"| imgsz={imgsz} | dropout={dropout} | freeze={freeze}) ---"
     )
     model.train(
         data=str(dataset_dir),
@@ -195,6 +204,36 @@ def run_yolo_pipeline(
     model_prefix: str,
     display_name: str,
 ) -> dict[str, Path]:
+    if args.main_only:
+        print("\n==========================================")
+        print(f"RUNNING MAIN-ONLY {display_name} STAGE 3")
+        print("==========================================")
+
+        pretrained_weights = (
+            PROJECT_RUNS_DIR / "classify" / f"{model_prefix}_binary_pretrain" / "weights" / "best.pt"
+        )
+        if not pretrained_weights.exists():
+            raise FileNotFoundError(
+                f"Pretrained YOLO checkpoint not found at: {pretrained_weights}\n"
+                f"Run full pipeline first without --main-only."
+            )
+
+        main_binary_weights = train_yolo_classifier(
+            dataset_dir=COMBINED_BINARY_DIR,
+            model_source=pretrained_weights,
+            epochs=args.main_epochs,
+            imgsz=args.imgsz,
+            batch=args.batch,
+            dropout=0.0,
+            lr0=0.0003,
+            freeze=None,
+            run_name=f"{model_prefix}_main_combined",
+        )
+        return {
+            "binary_pretrain": pretrained_weights,
+            "main_combined": main_binary_weights,
+        }
+
     print("\n==========================================")
     print(f"RUNNING 3-STAGE {display_name} PIPELINE")
     print("==========================================")
@@ -248,6 +287,22 @@ def run_yolo_pipeline(
 # ==========================================
 # 5. MOBILENETV2 CLASSIFIER TRAINER
 # ==========================================
+def load_mobilenetv2_state_dict(checkpoint_path: Path) -> dict[str, torch.Tensor]:
+    """Loads a saved MobileNetV2 checkpoint from a .pt file or run directory."""
+    if checkpoint_path.is_dir():
+        checkpoint_path = checkpoint_path / "weights" / "best.pt"
+
+    if not checkpoint_path.exists():
+        raise FileNotFoundError(
+            f"Pretrained MobileNetV2 checkpoint not found at: {checkpoint_path}\n"
+            f"Run full pipeline first without --main-only."
+        )
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
+        return checkpoint["model_state_dict"]
+    return checkpoint
+
+
 def build_mobilenetv2(
     num_classes: int,
     dropout: float = 0.2,
@@ -483,6 +538,40 @@ def train_mobilenetv2_classifier(
 
 def run_mobilenetv2_pipeline(args: argparse.Namespace) -> dict[str, Path]:
     pipeline_start_time = time.perf_counter()
+
+    # Load existing pretrained model ONLY when --main-only is enabled
+    if args.main_only:
+        print("\n==========================================")
+        print("RUNNING MAIN-ONLY MOBILENETV2 STAGE 3")
+        print("==========================================")
+
+        pretrained_weights = DEFAULT_MOBILENETV2_PRETRAIN_PATH
+        print(f"Loading pretrained weights from: {pretrained_weights}")
+        binary_pretrain_state = load_mobilenetv2_state_dict(pretrained_weights)
+
+        main_binary_weights, _ = train_mobilenetv2_classifier(
+            dataset_dir=COMBINED_BINARY_DIR,
+            init_state_dict=binary_pretrain_state,
+            epochs=args.main_epochs,
+            imgsz=args.imgsz,
+            batch=args.batch,
+            dropout=0.0,
+            lr0=0.0003,
+            freeze_backbone=False,
+            run_name="mobilenetv2_cls_main_combined",
+            save_checkpoint=True,
+        )
+
+        total_pipeline_elapsed = time.perf_counter() - pipeline_start_time
+        print(f"\nTotal MobileNetV2 main-only training time: {format_duration(total_pipeline_elapsed)}")
+
+        assert main_binary_weights is not None
+        return {
+            "binary_pretrain": pretrained_weights,
+            "main_combined": main_binary_weights,
+        }
+
+    # Full 3-stage training (does NOT touch DEFAULT_MOBILENETV2_PRETRAIN_PATH)
     print("\n==========================================")
     print("RUNNING 3-STAGE MOBILENETV2 PIPELINE")
     print("==========================================")
@@ -542,20 +631,19 @@ def run_mobilenetv2_pipeline(args: argparse.Namespace) -> dict[str, Path]:
 
 # ==========================================
 # 6. MAIN CLASSIFICATION PIPELINE
-#   python train_classifiers.py --model yolo11 --pretrain-epochs 5 --binary-pretrain-epochs 5 --main-epochs 20 --imgsz 96
-#   python train_classifiers.py --model yolov8 --pretrain-epochs 5 --binary-pretrain-epochs 5 --main-epochs 20 --imgsz 96
-#   python train_classifiers.py --model mobilenetv2 --pretrain-epochs 5 --binary-pretrain-epochs 5 --main-epochs 20 --imgsz 96
-#   For train all us "all" or skip the arg
 # ==========================================
 if __name__ == "__main__":
     args = parse_args()
 
-    # Verify only the three datasets used for training exist
-    verify_datasets_exist([
-        MULTICLASS_PRETRAIN_DIR,
-        BINARY_PRETRAIN_DIR,
-        COMBINED_BINARY_DIR,
-    ])
+    # Verify only the required datasets exist
+    if args.main_only:
+        verify_datasets_exist([COMBINED_BINARY_DIR])
+    else:
+        verify_datasets_exist([
+            MULTICLASS_PRETRAIN_DIR,
+            BINARY_PRETRAIN_DIR,
+            COMBINED_BINARY_DIR,
+        ])
 
     saved_weights: dict[str, dict[str, Path]] = {}
 
@@ -567,13 +655,13 @@ if __name__ == "__main__":
             display_name="YOLO11-CLS",
         )
 
-    #if args.model in ("yolov8", "yolo", "all"):
-    #    saved_weights["YOLOv8-cls"] = run_yolo_pipeline(
-    #        args=args,
-    #        model_config=YOLOV8_MODEL_CONFIG,
-    #        model_prefix="yolov8n_cls",
-    #        display_name="YOLOV8-CLS",
-    #    )
+    if args.model in ("yolov8", "yolo", "all"):
+        saved_weights["YOLOv8-cls"] = run_yolo_pipeline(
+            args=args,
+            model_config=YOLOV8_MODEL_CONFIG,
+            model_prefix="yolov8n_cls",
+            display_name="YOLOV8-CLS",
+        )
 
     if args.model in ("mobilenetv2", "all"):
         saved_weights["MobileNetV2"] = run_mobilenetv2_pipeline(args)
@@ -583,5 +671,5 @@ if __name__ == "__main__":
     print("==========================================")
     for model_name, paths in saved_weights.items():
         print(f"\n[{model_name}]")
-        print(f"  1. Binary Pretrain weights: {paths['binary_pretrain']}")
+        print(f"  1. Pretrained weights used: {paths['binary_pretrain']}")
         print(f"  2. Main Combined weights:   {paths['main_combined']}")
